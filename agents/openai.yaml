@@ -1,0 +1,3 @@
+interface:
+  display_name: "Code Lesson HTML"
+  short_description: "Turn a source file into a guided HTML lesson"
