@@ -1,14 +1,15 @@
 # Code Learning HTML
 
-A Codex skill that turns one specified source file into a standalone, beginner-friendly HTML lesson without changing the input code.
+A Codex skill that creates or updates standalone HTML lessons for a source file or a feature spanning several files.
 
 The generated page is designed for source-level study rather than code review. It explains the file's execution flow, data ownership and control flow, unfamiliar language syntax, and relevant domain APIs. It also separates observed behavior from external assumptions and optional improvement ideas.
 
 ## What it produces
 
 - A self-contained UTF-8 HTML file with no external fonts, frameworks, or CDN dependencies.
-- A progressive tutorial layout: purpose, vocabulary, execution map, focused source excerpts, syntax glossary, caveats, and exercises.
-- Original source excerpts with line numbers, internal table-of-contents links, and copy buttons.
+- An opening relationship diagram that connects source files, classes, and functions and labels how control or data moves between them.
+- Syntax-highlighted excerpts with original line numbers and inline teaching comments. Readers can hide the teaching comments or copy just the source.
+- A guided walkthrough with focused explanations, a syntax glossary, caveats, and exercises.
 - Syntax explanations in the user's language, including why a construct matters in the examined file.
 
 ## Use in Codex

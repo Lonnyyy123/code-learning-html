@@ -1,6 +1,6 @@
 ---
 name: code-learning-html
-description: Generate a standalone, beginner-friendly HTML lesson for a specified source file without modifying that source. Use when someone wants to understand a code file's execution flow, language-specific syntax, or domain APIs through detailed annotated explanation.
+description: Create or update a standalone HTML lesson that teaches a source file or a feature spanning several files. Use for code walkthroughs with relationship diagrams, syntax highlighting, and inline explanations. Preserve the input source files.
 ---
 
 # Code Learning Html
@@ -9,10 +9,10 @@ Create a durable HTML study guide next to the requested output location while pr
 
 ## Workflow
 
-1. Read the complete requested source file and the smallest set of directly relevant local headers, build files, or callers needed to explain it correctly. Identify the language, runtime/library APIs, and a beginner-reasonable knowledge baseline from the user's request.
-2. Map the file's execution path before drafting: entry points, initialization, steady-state loop or call graph, cleanup, data ownership, and concurrency or error paths where relevant. Do not invent behavior that is outside the provided code; clearly label assumptions and unknown external behavior.
-3. Read [the HTML lesson specification](references/html-lesson-spec.md), then create one standalone `.html` file. Default to `<source-stem>.study.html` alongside the source, unless the user chooses another location. Do not modify the source, its adjacent headers, or the project configuration.
-4. Open or render the generated HTML when the environment supports it. At minimum, inspect the generated file and ensure it has one source excerpt per discussed region, internally working anchors, and no unresolved placeholders.
+1. Read the requested source and the directly relevant callers, dependencies, or headers. For a feature spanning several files, start at its entry point and follow the calls that implement it. When revising a lesson, read the existing page and preserve its useful examples and working anchors.
+2. Trace control flow, data ownership, and any important synchronization or error paths. Convert that trace into a relationship diagram at the start of the lesson. Mark assumptions and unknown external behavior.
+3. Follow [the HTML lesson specification](references/html-lesson-spec.md) for the diagram, code highlighting, and teaching comments. For a new lesson about one file, default to `<source-stem>.study.html` alongside the source. Apply a requested revision to the existing lesson files.
+4. Verify that excerpts match the source and render the lesson on wide and narrow viewports when possible. Check that the diagram shows the actual call or data paths and that copying a code block excludes teaching comments and line numbers.
 
 ## Explanation standards
 
