@@ -1,0 +1,1486 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="mini-sglang Chunk GDN 优化史：从 32-token Tensor Core 初版到 4090 上 64-token 融合 chunk，逐轮拆解每次优化带来的收益、代价与失败实验。">
+<title>mini-sglang · Chunk GDN 优化史</title>
+<style>
+  :root{
+    --bg:#080d19;
+    --bg-2:#0c1324;
+    --panel:#101a2e;
+    --panel-2:#15213a;
+    --panel-3:#1a2946;
+    --text:#e9effc;
+    --muted:#9aa9c9;
+    --faint:#6f7f9f;
+    --line:#253352;
+    --line-2:#354668;
+    --accent:#2dd4bf;
+    --accent-2:#fbbf24;
+    --blue:#60a5fa;
+    --violet:#a78bfa;
+    --good:#34d399;
+    --bad:#fb7185;
+    --code:#070c16;
+    --radius:18px;
+    --shadow:0 22px 60px rgba(0,0,0,.35);
+    --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;
+  }
+  html[data-theme="light"]{
+    --bg:#f5f7fb;
+    --bg-2:#eef2f9;
+    --panel:#ffffff;
+    --panel-2:#f2f5fb;
+    --panel-3:#e8eef8;
+    --text:#152036;
+    --muted:#536381;
+    --faint:#7a89a4;
+    --line:#dce3ef;
+    --line-2:#c8d3e5;
+    --accent:#0f9f8f;
+    --accent-2:#b77900;
+    --blue:#2563eb;
+    --violet:#7c3aed;
+    --good:#0f8a5f;
+    --bad:#d92d4b;
+    --code:#111827;
+    --shadow:0 18px 45px rgba(31,45,75,.10);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    background:
+      radial-gradient(1000px 600px at 12% -10%, rgba(45,212,191,.10), transparent 60%),
+      radial-gradient(900px 560px at 92% 4%, rgba(96,165,250,.10), transparent 62%),
+      var(--bg);
+    color:var(--text);
+    font-family:var(--sans);
+    line-height:1.72;
+    -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility;
+  }
+  ::selection{background:rgba(45,212,191,.28)}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline;text-underline-offset:3px}
+  code,kbd{font-family:var(--mono)}
+  .wrap{width:min(1260px,calc(100% - 48px));margin:0 auto}
+  .skip{position:absolute;left:-9999px;top:0;background:var(--panel);color:var(--text);padding:10px 14px;z-index:99}
+  .skip:focus{left:12px;top:12px}
+  #progress{position:fixed;left:0;top:0;height:3px;width:0;background:linear-gradient(90deg,var(--accent),var(--blue),var(--accent-2));z-index:100;transition:width .08s linear}
+
+  /* hero */
+  .hero{position:relative;overflow:hidden;border-bottom:1px solid var(--line);padding:64px 0 38px}
+  .hero::before{
+    content:"";position:absolute;inset:-40% -10% auto;height:520px;pointer-events:none;
+    background:
+      radial-gradient(closest-side at 30% 40%, rgba(45,212,191,.17), transparent 72%),
+      radial-gradient(closest-side at 78% 30%, rgba(96,165,250,.13), transparent 70%);
+    filter:blur(10px);
+  }
+  .hero .wrap{position:relative}
+  .eyebrow{display:flex;flex-wrap:wrap;gap:10px;align-items:center;color:var(--faint);font-size:.76rem;letter-spacing:.18em;text-transform:uppercase;font-weight:700}
+  .eyebrow .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 18px var(--accent)}
+  h1{font-size:clamp(2.05rem,5.4vw,4.15rem);line-height:1.08;letter-spacing:-.045em;margin:18px 0 14px;max-width:1000px}
+  h1 .grad{background:linear-gradient(92deg,var(--accent),var(--blue) 48%,var(--accent-2));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lede{max-width:900px;color:var(--muted);font-size:1.06rem;line-height:1.9;margin:0}
+  .lede strong{color:var(--text)}
+  .hero-meta{display:flex;flex-wrap:wrap;gap:10px 22px;margin-top:18px;color:var(--faint);font-size:.82rem}
+  .hero-meta span{display:inline-flex;align-items:center;gap:7px}
+  .hero-meta b{color:var(--muted);font-weight:600}
+  .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:32px}
+  .stat{background:linear-gradient(180deg,rgba(255,255,255,.035),transparent 70%),var(--panel);border:1px solid var(--line);border-radius:16px;padding:17px 18px;min-width:0}
+  .stat .k{font-size:.72rem;text-transform:uppercase;letter-spacing:.12em;color:var(--faint);font-weight:700}
+  .stat .v{font-size:1.55rem;font-weight:800;letter-spacing:-.03em;margin-top:6px;white-space:nowrap}
+  .stat .d{font-size:.78rem;color:var(--muted);margin-top:3px}
+  .stat .v small{font-size:.72rem;font-weight:600;color:var(--muted);letter-spacing:0}
+  .toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+  .btn{appearance:none;border:1px solid var(--line-2);background:var(--panel);color:var(--text);border-radius:999px;padding:9px 15px;font:600 .82rem var(--sans);cursor:pointer;transition:.18s}
+  .btn:hover{border-color:var(--accent);transform:translateY(-1px)}
+  .btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .btn.ghost{background:transparent}
+
+  /* layout */
+  .shell{display:grid;grid-template-columns:264px minmax(0,1fr);gap:44px;padding:38px 0 90px}
+  .sidebar{position:sticky;top:22px;align-self:start;max-height:calc(100vh - 44px);overflow:auto;padding-right:4px}
+  .brand{display:flex;align-items:center;gap:10px;color:var(--text);font-weight:800;letter-spacing:-.02em;text-decoration:none;margin-bottom:14px}
+  .brand .mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(140deg,var(--accent),var(--blue));display:grid;place-items:center;color:#041018;font-size:.8rem;font-weight:900}
+  #toc{display:flex;flex-direction:column;gap:2px;border-left:1px solid var(--line);padding-left:14px}
+  #toc a{display:block;color:var(--muted);font-size:.82rem;line-height:1.5;padding:6px 9px;border-radius:8px;text-decoration:none;transition:.15s}
+  #toc a:hover{color:var(--text);background:var(--panel-2)}
+  #toc a.active{color:var(--accent);background:rgba(45,212,191,.09);font-weight:700}
+  .toc-note{font-size:.72rem;color:var(--faint);line-height:1.65;border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+  main{min-width:0}
+  section{scroll-margin-top:84px;margin-bottom:64px}
+  section > h2{font-size:clamp(1.45rem,3.2vw,2.25rem);letter-spacing:-.03em;line-height:1.2;margin:0 0 12px;display:flex;align-items:center;gap:12px}
+  section > h2 .num{font:800 .72rem var(--mono);color:var(--accent);border:1px solid rgba(45,212,191,.35);background:rgba(45,212,191,.08);width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none}
+  section > .sub{color:var(--muted);max-width:900px;margin:0 0 22px;font-size:.96rem}
+  h3{font-size:1.13rem;letter-spacing:-.015em;margin:26px 0 10px}
+  h4{font-size:.98rem;margin:18px 0 8px}
+  p{margin:0 0 13px}
+  ul,ol{margin:0 0 14px;padding-left:1.4em}
+  li{margin:4px 0}
+  strong{color:var(--text)}
+  .muted{color:var(--muted)}
+  .small{font-size:.82rem}
+  .mono{font-family:var(--mono)}
+  .nowrap{white-space:nowrap}
+
+  /* generic cards */
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px;box-shadow:0 1px 0 rgba(255,255,255,.025) inset;min-width:0}
+  .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+  .grid-2 > *,.grid-3 > *{min-width:0}
+  .kpis{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .kpi{background:var(--panel-2);border:1px solid var(--line);border-radius:999px;padding:5px 10px;font-size:.76rem;color:var(--muted)}
+  .kpi b{color:var(--text);font-variant-numeric:tabular-nums}
+  .tag{display:inline-flex;align-items:center;gap:5px;font:700 .68rem var(--mono);letter-spacing:.02em;padding:3px 8px;border-radius:999px;border:1px solid var(--line-2);color:var(--muted);white-space:nowrap}
+  .tag.g3050{color:var(--accent-2);border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.08)}
+  .tag.g4090{color:var(--blue);border-color:rgba(96,165,250,.35);background:rgba(96,165,250,.08)}
+  .tag.fix{color:var(--bad);border-color:rgba(251,113,133,.35);background:rgba(251,113,133,.08)}
+  .tag.early{color:var(--violet);border-color:rgba(167,139,250,.35);background:rgba(167,139,250,.08)}
+  .tag.measured{color:var(--good);border-color:rgba(52,211,153,.32);background:rgba(52,211,153,.07)}
+  .tag.qual{color:var(--muted)}
+  .delta{font:800 .76rem var(--mono);padding:3px 8px;border-radius:7px;background:rgba(52,211,153,.10);color:var(--good);white-space:nowrap}
+  .delta.flat{background:rgba(154,169,201,.10);color:var(--muted)}
+  .delta.warn{background:rgba(251,191,36,.10);color:var(--accent-2)}
+
+  .note,.warn,.danger{border-radius:0 12px 12px 0;padding:13px 16px;margin:16px 0;font-size:.9rem;line-height:1.72}
+  .note{border-left:3px solid var(--accent);background:rgba(45,212,191,.075)}
+  .warn{border-left:3px solid var(--accent-2);background:rgba(251,191,36,.075)}
+  .danger{border-left:3px solid var(--bad);background:rgba(251,113,133,.075)}
+  .note .label,.warn .label,.danger .label{display:block;font:800 .7rem var(--mono);letter-spacing:.12em;text-transform:uppercase;margin-bottom:4px;color:var(--accent)}
+  .warn .label{color:var(--accent-2)}
+  .danger .label{color:var(--bad)}
+
+  /* flow */
+  .flow{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:22px;display:grid;gap:9px;overflow:hidden}
+  .flow-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .flow-row.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .flow-row.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .node{background:var(--panel-2);border:1px solid var(--line-2);border-radius:12px;padding:11px 12px;min-width:0}
+  .node .n{font:700 .82rem var(--mono);color:var(--text);overflow-wrap:anywhere}
+  .node .r{font-size:.73rem;color:var(--muted);line-height:1.55;margin-top:3px}
+  .node.entry{border-color:var(--accent);background:linear-gradient(180deg,rgba(45,212,191,.10),var(--panel-2))}
+  .node.alt{border-color:rgba(251,191,36,.45)}
+  .node.out{border-color:rgba(96,165,250,.45)}
+  .arrow{display:flex;align-items:center;justify-content:center;gap:8px;color:var(--faint);font:700 .72rem var(--mono);letter-spacing:.06em}
+  .arrow::before,.arrow::after{content:"";height:1px;background:var(--line-2);flex:1}
+  .flow-split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px;font-size:.74rem;color:var(--muted)}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+
+  /* formulas */
+  .formula{background:var(--code);border:1px solid #1f2d49;border-radius:14px;padding:16px 18px;overflow-x:auto;margin:14px 0;font:500 .87rem/1.95 var(--mono);color:#d7e4ff;white-space:pre}
+  .formula .cm{color:#7890b5}
+  .formula .hl{color:#fbbf24}
+  .formula .tl{color:#2dd4bf}
+  .math-inline{font-family:var(--mono);font-size:.9em;background:var(--panel-2);border:1px solid var(--line);border-radius:6px;padding:1px 5px;white-space:nowrap}
+
+  /* tables */
+  .table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+  table{width:100%;border-collapse:collapse;font-size:.84rem;min-width:680px}
+  th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+  th{background:var(--panel-2);color:var(--muted);font:700 .72rem var(--sans);letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;position:sticky;top:0}
+  tr:last-child td{border-bottom:0}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  tr.total td{background:rgba(45,212,191,.055);font-weight:700}
+  tr.muted-row td{color:var(--muted)}
+  .table-note{font-size:.76rem;color:var(--faint);margin-top:8px;line-height:1.65}
+
+  /* bars */
+  .bars{display:grid;gap:10px;margin:14px 0 4px}
+  .bar-row{display:grid;grid-template-columns:112px minmax(0,1fr) 70px;gap:12px;align-items:center;font-size:.8rem}
+  .bar-label{color:var(--muted);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bar-track{height:11px;background:var(--panel-2);border:1px solid var(--line);border-radius:999px;overflow:hidden}
+  .bar-fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--blue));min-width:2px}
+  .bar-fill.amber{background:linear-gradient(90deg,var(--accent-2),#fb7185)}
+  .bar-fill.violet{background:linear-gradient(90deg,var(--violet),var(--blue))}
+  .bar-val{text-align:right;font:700 .78rem var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+  /* timeline */
+  .filters{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 22px;align-items:center}
+  .filter{appearance:none;border:1px solid var(--line-2);background:transparent;color:var(--muted);border-radius:999px;padding:7px 12px;font:700 .76rem var(--sans);cursor:pointer;transition:.16s}
+  .filter:hover{color:var(--text);border-color:var(--accent)}
+  .filter.active{background:var(--accent);border-color:var(--accent);color:#041018}
+  .filter .count{opacity:.65;font-weight:600;margin-left:4px}
+  .timeline{position:relative;margin-top:10px}
+  .timeline::before{content:"";position:absolute;left:117px;top:8px;bottom:18px;width:2px;background:linear-gradient(180deg,rgba(45,212,191,.55),rgba(96,165,250,.22),transparent)}
+  .t-item{display:grid;grid-template-columns:100px minmax(0,1fr);gap:34px;position:relative;padding-bottom:22px}
+  .t-item::before{content:"";position:absolute;left:111px;top:12px;width:14px;height:14px;border-radius:50%;background:var(--bg);border:2px solid var(--accent);box-shadow:0 0 0 4px rgba(45,212,191,.08)}
+  .t-item[data-kind="fix"]::before{border-color:var(--bad);box-shadow:0 0 0 4px rgba(251,113,133,.08)}
+  .t-item[data-kind="early"]::before{border-color:var(--violet);box-shadow:0 0 0 4px rgba(167,139,250,.08)}
+  .t-date{font:800 .76rem var(--mono);color:var(--faint);padding-top:9px;text-align:right;letter-spacing:.02em}
+  .t-body{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px 17px;min-width:0}
+  .t-head{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-bottom:6px}
+  .hash{font:700 .72rem var(--mono);color:var(--accent);background:rgba(45,212,191,.08);border:1px solid rgba(45,212,191,.25);padding:2px 7px;border-radius:6px}
+  .t-body h3{font-size:1rem;margin:0 0 6px;line-height:1.45}
+  .t-body p{font-size:.88rem;color:var(--muted);margin:0 0 9px;line-height:1.72}
+  .t-body p:last-child{margin-bottom:0}
+  .t-body strong{color:var(--text)}
+  .t-body .why{font-size:.82rem;color:var(--faint);border-top:1px dashed var(--line);padding-top:8px;margin-top:9px}
+  .t-item.hide{display:none}
+  body.hide-why .why{display:none}
+
+  /* callout code */
+  .code-card{border:1px solid #1e2a44;border-radius:14px;overflow:hidden;background:var(--code);margin:14px 0}
+  .code-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:#0c1422;border-bottom:1px solid #1e2a44;color:#8fa3c8;font:600 .72rem var(--mono)}
+  .code-head .path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .copy{appearance:none;border:1px solid #2a3a5a;background:#111c2f;color:#a9bbda;border-radius:7px;padding:4px 9px;font:700 .68rem var(--mono);cursor:pointer;flex:none}
+  .copy:hover{color:#fff;border-color:#3f5b8a}
+  .copy.ok{color:#34d399;border-color:rgba(52,211,153,.45)}
+  .code-lines{margin:0;padding:14px 16px 14px 52px;color:#d5e2f8;font:500 .79rem/1.72 var(--mono);background:var(--code);overflow-x:auto}
+  .code-lines li{white-space:pre;margin:0;padding-left:10px}
+  .code-lines li::marker{color:#566b90;font-size:.72rem}
+  .code-lines .kw{color:#c792ea}
+  .code-lines .ty{color:#82aaff}
+  .code-lines .num{color:#f78c6c}
+  .code-lines .str{color:#c3e88d}
+  .code-lines .cm{color:#63789c}
+
+  /* details */
+  details{border:1px solid var(--line);border-radius:12px;background:var(--panel);margin:10px 0;overflow:hidden}
+  details summary{cursor:pointer;padding:13px 16px;font-weight:700;font-size:.9rem;list-style:none;display:flex;align-items:center;gap:9px}
+  details summary::-webkit-details-marker{display:none}
+  details summary::before{content:"+";font:800 .95rem var(--mono);color:var(--accent);width:18px}
+  details[open] summary::before{content:"−"}
+  details .details-body{padding:0 16px 15px;color:var(--muted);font-size:.88rem;line-height:1.75}
+  details .details-body p:last-child{margin-bottom:0}
+
+  /* exercise */
+  .exercise{counter-reset:q;display:grid;gap:12px}
+  .q{border:1px solid var(--line);background:var(--panel);border-radius:14px;padding:15px 17px}
+  .q .qh{display:flex;gap:10px;align-items:flex-start;font-weight:700;font-size:.92rem}
+  .q .qh .n{flex:none;width:24px;height:24px;border-radius:7px;background:rgba(45,212,191,.10);border:1px solid rgba(45,212,191,.3);color:var(--accent);display:grid;place-items:center;font:800 .72rem var(--mono)}
+  .q .hint{font-size:.82rem;color:var(--muted);margin-top:7px;padding-left:34px}
+  .q details{margin:10px 0 0 34px;background:var(--panel-2)}
+  .q details summary{padding:9px 12px;font-size:.8rem}
+
+  footer{border-top:1px solid var(--line);padding:30px 0 50px;color:var(--faint);font-size:.8rem}
+  footer .cols{display:grid;grid-template-columns:2fr 1fr;gap:30px}
+  footer h4{color:var(--muted);font-size:.78rem;letter-spacing:.08em;text-transform:uppercase;margin:0 0 8px}
+  footer ul{list-style:none;padding:0;margin:0}
+  footer li{margin:4px 0}
+  .top-link{position:fixed;right:18px;bottom:18px;width:40px;height:40px;border-radius:12px;border:1px solid var(--line-2);background:var(--panel);color:var(--text);display:grid;place-items:center;text-decoration:none;box-shadow:var(--shadow);opacity:0;pointer-events:none;transition:.2s;z-index:50}
+  .top-link.show{opacity:1;pointer-events:auto}
+  .top-link:hover{border-color:var(--accent);text-decoration:none}
+
+  @media (max-width:980px){
+    .shell{grid-template-columns:1fr;gap:26px}
+    .sidebar{position:static;max-height:none;overflow:visible}
+    #toc{flex-direction:row;flex-wrap:wrap;border-left:0;padding-left:0;gap:6px}
+    #toc a{font-size:.76rem;border:1px solid var(--line);padding:5px 9px}
+    .toc-note{display:none}
+    .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .grid-3{grid-template-columns:repeat(2,minmax(0,1fr))}
+  }
+  @media (max-width:720px){
+    .wrap{width:min(100% - 30px,1260px)}
+    .hero{padding-top:44px}
+    .stats{grid-template-columns:1fr 1fr}
+    .stat .v{font-size:1.25rem}
+    .grid-2,.grid-3{grid-template-columns:1fr}
+    .timeline::before{left:7px}
+    .t-item{grid-template-columns:1fr;gap:6px;padding-left:28px;padding-bottom:18px}
+    .t-item::before{left:0;top:9px}
+    .t-date{text-align:left;padding-top:0;font-size:.72rem}
+    .flow-row,.flow-row.two,.flow-row.four{grid-template-columns:1fr}
+    .flow-split{grid-template-columns:1fr}
+    .arrow{justify-content:flex-start;padding-left:12px}
+    .arrow::before{display:none}
+    .bar-row{grid-template-columns:84px minmax(0,1fr) 60px}
+    footer .cols{grid-template-columns:1fr}
+    .q details{margin-left:0}
+    table{min-width:600px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    html{scroll-behavior:auto}
+    *{transition:none!important;animation:none!important}
+  }
+  @media print{
+    :root{--bg:#fff;--panel:#fff;--panel-2:#f6f8fc;--text:#111;--muted:#444;--line:#ddd;--code:#f4f4f4}
+    body{background:#fff}
+    .sidebar,.toolbar,.top-link,#progress,.filters{display:none!important}
+    .shell{grid-template-columns:1fr;padding-top:0}
+    .t-item{break-inside:avoid}
+    .code-card{break-inside:avoid}
+    a{color:#111;text-decoration:underline}
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+<div id="progress" aria-hidden="true"></div>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <div class="eyebrow"><span class="dot"></span><span>mini-sglang · kernel study</span><span>·</span><span>2026-12-07</span></div>
+    <h1>Chunk GDN：从“只快 4%”<br>到 4090 上 <span class="grad">1.17× FLA</span></h1>
+    <p class="lede">
+      这是一份关于 mini-sglang 里 <strong>Gated DeltaNet（GDN）chunkwise prefill</strong> 的优化复盘。
+      它不按“源码目录”讲，而是按时间讲：<strong>每一次提交想解决哪个瓶颈、动了哪段代码、把哪一段 µs 拿掉了、又付出了什么代价</strong>。
+      结论先说：Tensor Core 本身并没有自动带来加速；真正的大头来自融合、BF16 打包、把串行段压到最小、把独立 tile 移出串行路径，以及最后把 chunk 从 32 加宽到 64。
+    </p>
+    <div class="hero-meta">
+      <span><b>代码基线</b> b0d871f（GDN 最后提交）</span>
+      <span><b>仓库 HEAD</b> d44c36e</span>
+      <span><b>测量</b> RTX 3050 Laptop 4GB / RTX 4090</span>
+      <span><b>性质</b> 算子级微基准，不是完整模型 TTFT</span>
+    </div>
+    <div class="stats">
+      <div class="stat">
+        <div class="k">3050 stage total</div>
+        <div class="v">3588 → 1912 <small>µs</small></div>
+        <div class="d">11-16 → 11-18，−46.7%</div>
+      </div>
+      <div class="stat">
+        <div class="k">3050 2048 p50</div>
+        <div class="v">~1521 <small>µs</small></div>
+        <div class="d">约为 FLA 的 80.7%，11-18 末</div>
+      </div>
+      <div class="stat">
+        <div class="k">4090 graph 2048</div>
+        <div class="v">270.2 → 167.4 <small>µs</small></div>
+        <div class="d">11-26 起点 → 12-03，−38.0%</div>
+      </div>
+      <div class="stat">
+        <div class="k">最终 / FLA</div>
+        <div class="v">1.17× <small>core</small></div>
+        <div class="d">即慢 17%；端到端 1.43×（时间比）</div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button class="btn" id="themeBtn" type="button">切换主题</button>
+      <button class="btn ghost" id="explainBtn" type="button">隐藏机制讲解</button>
+      <a class="btn ghost" href="#timeline">直接看优化年表</a>
+      <a class="btn ghost" href="#numbers">直接看数据</a>
+    </div>
+  </div>
+</header>
+
+<div class="wrap shell">
+  <aside class="sidebar">
+    <a class="brand" href="#top"><span class="mark">GDN</span><span>chunk 优化史</span></a>
+    <nav id="toc" aria-label="目录">
+      <a href="#conclusion">01 · 先看结论</a>
+      <a href="#prereq">02 · 前置知识</a>
+      <a href="#overview">03 · 全景与路径</a>
+      <a href="#math">04 · 块内三角系统</a>
+      <a href="#timeline">05 · 优化年表</a>
+      <a href="#numbers">06 · 每一轮换了多少</a>
+      <a href="#mechanisms">07 · 五个关键机制</a>
+      <a href="#failures">08 · 失败与回退</a>
+      <a href="#repro">09 · 复现与口径</a>
+      <a href="#exercises">10 · 自测</a>
+    </nav>
+    <div class="toc-note">
+      <strong>读数字的三条规则</strong><br>
+      ① 低者更好；Δ = (新−旧)/旧。<br>
+      ② “×FLA”表示<strong>耗时</strong>是 FLA 的多少倍，1.17× 即慢 17%。<br>
+      ③ 3050 与 4090、stage 与 graph、算子与端到端，不能拼成一条曲线。
+    </div>
+  </aside>
+
+  <main id="main">
+
+    <!-- 01 -->
+    <section id="conclusion">
+      <h2><span class="num">01</span>先看结论：哪一步真的有用</h2>
+      <p class="sub">
+        如果把这段历史压缩成四句话：初版 Tensor Core 只比融合递推快约 4%；11 月中旬到 11 月 18 日的融合与打包把 3050 上的 stage 时间几乎砍半；
+        11 月 25–26 日的低层调度把 4090 的 2048-token graph 从 270 µs 压到 225.7 µs；
+        12 月 3 日的 64-token chunk 再把它压到 167.4 µs，核心只比 FLA 慢 17%。
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="tag measured">实测 · 2026-10-09</div>
+          <h3 style="margin-top:10px">Tensor Core 初版：512–2048 token 只有 1.04×</h3>
+          <p class="small muted">与已有的融合 CUDA 递推比，BF16 在 512/1024/2048 上约 1.05×/1.04×/1.04×；32 和 128 token 反而更慢（0.55×/0.92×）。所以默认阈值被保守地放在本次 extend ≥ 512 token。</p>
+          <p class="small muted" style="margin-bottom:0"><strong>教训：</strong>把逐 token 递推改写成矩阵乘，只是减少了串行单位；边界状态、三角求解、workspace 和 kernel 启动仍然会吃掉 Tensor Core 的收益。</p>
+        </div>
+        <div class="card">
+          <div class="tag measured">实测 · 2026-11-18</div>
+          <h3 style="margin-top:10px">3050：3588 → 1912 µs，再稳定到 ~1500 µs</h3>
+          <p class="small muted">11-16 的 stage 总和是 3588 µs；11-18 round 10 是 1957.3 µs；把本地 solve 融进 fused kernel 后是 1843.3 µs；再做双流、直读 mixed、Q/K key-head 去重，2048-token p50 稳定在 1517–1521 µs，约为 FLA 的 80.7%。</p>
+          <p class="small muted" style="margin-bottom:0"><strong>注意：</strong>这些比例来自不同轮次的 FLA 基线，FLA 自身均值会漂移，不能把 54.2%、72.6%、80.7% 当成同一分母下的连续曲线。</p>
+        </div>
+        <div class="card">
+          <div class="tag measured">实测 · 2026-11-26</div>
+          <h3 style="margin-top:10px">4090：2048-token graph 270.2 → 225.7 µs</h3>
+          <p class="small muted">ldmatrix（−5.3%）、state update 与 output 重叠（−2.9%）、BF16 state mirror + 分块 solve（−3.3%）、coefficient tile 全 chunk 并行（−4.0%）、标量/系数提前一个 chunk 取（−2.3%）。每一步都只有几个百分点，但叠起来是 16.5%。</p>
+          <p class="small muted" style="margin-bottom:0"><strong>共同点：</strong>都不是换算法，而是把依赖链上的等待挪走，或者让更多 warp 在同一个 chunk 内有活干。</p>
+        </div>
+        <div class="card">
+          <div class="tag measured">实测 · 2026-12-03</div>
+          <h3 style="margin-top:10px">64-token chunk：191.7 → 167.4 µs</h3>
+          <p class="small muted">CFB=64 把串行迭代次数减半，state 乘积从 2 个 tile 宽变成 4 个 tile 宽；QKᵀ 放到垂直 grid 里每 chunk 只算一次，下一状态的 S0 直接从刚写出的 tile 发布。2048-token 对 FLA 从 1.61× 降到 1.41×。</p>
+          <p class="small muted" style="margin-bottom:0"><strong>最后一步：</strong>b0d871f 把 delta 收窄到已经死掉的 coefficient tile 里，去掉一次 barrier；4096 上再省 17.5 µs，1024/2048 基本持平。</p>
+        </div>
+      </div>
+
+      <div class="warn">
+        <span class="label">口径警告</span>
+        本页把“提交信息里的实测值”“验证文档里的分阶段值”“用户记录的最终值”分开标注。3050 是 4GB 笔记本 GPU + Windows 原生；4090 是 Linux + CUDA graph 的算子实验。所有数字都不是完整 Qwen3.5 的 TTFT 或生成吞吐，也没有重新测 MTP 接受率。
+      </div>
+    </section>
+
+    <!-- 02 -->
+    <section id="prereq">
+      <h2><span class="num">02</span>前置知识：只要记住这五件事</h2>
+      <p class="sub">如果你已经写过 GDN 或线性注意力，可以跳到 <a href="#timeline">优化年表</a>。这里的定义只服务于后文。</p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>① GDN 的递推式</h3>
+          <div class="formula">S_t = decay_t · S_{t-1} + k_t · delta_tᵀ
+delta_t = beta_t · (v_t − k_tᵀ · (decay_t · S_{t-1}))
+o_t = q_tᵀ · S_t</div>
+          <p class="small muted" style="margin-bottom:0">状态方向是 <span class="math-inline">S[head, Dk, Dv]</span>。q/k 已做 L2 归一化，q 还乘了 <span class="math-inline">1/√Dk</span>。不同 head、不同 V tile 可以并行；<strong>token 之间仍有状态依赖</strong>。</p>
+        </div>
+        <div class="card">
+          <h3>② chunkwise 做了什么</h3>
+          <div class="formula">把一个块内的递推展开成
+单位下三角系统 (I + L)</div>
+          <p class="small muted" style="margin-bottom:0">块内交互、WY 求解都可以并行准备；块与块之间只剩一个 <span class="math-inline">S0</span> 的顺序传递。它没有实现全序列 parallel prefix scan，也不是调度器层面的 chunked prefill。</p>
+        </div>
+        <div class="card">
+          <h3>③ Tensor Core 不是免费加速</h3>
+          <p class="small muted">WMMA 只负责矩阵乘。三角求解的对角块仍是标量前代，边界状态仍要顺序走；把数据搬进 shared memory、做 layout 转换、发 barrier，都会变成新的瓶颈。</p>
+          <p class="small muted" style="margin-bottom:0">后文会反复看到：<strong>优化掉一个 MMA，有时不如优化掉一次 barrier 或一次 global round-trip。</strong></p>
+        </div>
+        <div class="card">
+          <h3>④ 精度分层是性能设计的一部分</h3>
+          <p class="small muted">fast 路径把 Q/K/V 打成 BF16 packed rows，beta/log-decay 仍是 FP32；状态始终 FP32 累加与保存。三角逆的对角块用 FP32 标量前代，非对角块用 MMA 合成；对外发布的 coefficient tile 可以是 BF16。</p>
+          <p class="small muted" style="margin-bottom:0">所以它是“对齐 FLA 的 x1 精度档”，<strong>不是逐位 FP32 等价</strong>。容限没有因为优化而放宽。</p>
+        </div>
+        <div class="card">
+          <h3>⑤ 三种计时口径</h3>
+          <ul class="small muted" style="margin-bottom:0">
+            <li><strong>stage total</strong>：把 prepare/history/solve/fused/norm 各阶段相加，包含 Python/native 调用与 workspace。</li>
+            <li><strong>graph</strong>：把完整算子捕获进 CUDA Graph，用 event 计时；减少提交间隙，但不等于模型级 graph。</li>
+            <li><strong>FLA 对照</strong>：FLA 的 benchmark 默认不含它自己的 prep；所以“占 FLA 的百分比”会因分母是否含 prep 而差很多。</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>⑥ 怎么读本页的标签</h3>
+          <div class="kpis">
+            <span class="tag measured">实测</span><span class="small muted">提交信息或验证文档里的数字</span>
+          </div>
+          <div class="kpis">
+            <span class="tag qual">机制</span><span class="small muted">代码/文档能解释的因果关系</span>
+          </div>
+          <div class="kpis">
+            <span class="tag g3050">3050</span><span class="tag g4090">4090</span><span class="tag fix">修正</span><span class="tag early">早期</span>
+          </div>
+          <p class="small muted" style="margin-top:10px;margin-bottom:0">没有数字的改动会标“定性”；把不同口径的数字直接相加，是本页最想避免的错误。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 -->
+    <section id="overview">
+      <h2><span class="num">03</span>全景：一次 forward 里到底跑了什么</h2>
+      <p class="sub">入口在 <span class="mono">python/minisgl/kernel/gdn.py:170</span> 的 <span class="mono">chunk_gdn_cuda</span>。它先判断形状、精度和 fast 开关，再决定走 chunk 还是回退到融合递推。</p>
+
+      <div class="flow" aria-label="GDN chunk 前向路径关系图">
+        <div class="node entry">
+          <div class="n">chunk_gdn_cuda()</div>
+          <div class="r">gdn.py · 形状/精度/arch 检查 · 选择 packed 与 chunk 宽度</div>
+        </div>
+        <div class="arrow">shape / checkpoint / capture 分支</div>
+        <div class="flow-split">
+          <div class="node alt">
+            <div class="n">回退：recurrent_gdn_cuda()</div>
+            <div class="r">decode、MTP verify、需要逐 token journal、或 chunk 不支持的形状</div>
+          </div>
+          <div class="node">
+            <div class="n">chunk 路径</div>
+            <div class="r">普通 prefill；本次 extend ≥ MINISGL_GDN_CHUNK_MIN_TOKENS</div>
+          </div>
+        </div>
+        <div class="arrow">chunk 路径内部</div>
+        <div class="flow-row four">
+          <div class="node"><div class="n">chunk_history</div><div class="r">64×64 tile 转置；或 packed 路径直接读 mixed</div></div>
+          <div class="node"><div class="n">prepare_gdn_split</div><div class="r">conv + SiLU + Q/K norm + beta/log-decay；Q/K 每 key head 只存一份</div></div>
+          <div class="node"><div class="n">chunk_coeff_bf16</div><div class="r">并行求每 chunk 的 (I+L)⁻¹ 系数 tile；不依赖 S0</div></div>
+          <div class="node"><div class="n">chunk_attn_bf16</div><div class="r">并行求 QKᵀ/衰减的 attention tile；不依赖 S0</div></div>
+        </div>
+        <div class="arrow">串行边界状态 + 输出</div>
+        <div class="flow-row two">
+          <div class="node out"><div class="n">chunk_fused_bf16</div><div class="r">按 chunk 顺序：W/U solve、delta、Q·S0、A·delta、Kᵀ·delta；状态留在 FP32，S0 用 BF16 mirror</div></div>
+          <div class="node"><div class="n">gated_norm_prefill</div><div class="r">RMSNorm + 可学习 weight + SiLU gate；4 行/CTA</div></div>
+        </div>
+        <div class="arrow">输出与状态</div>
+        <div class="flow-row">
+          <div class="node out"><div class="n">output</div><div class="r">BF16/FP32 输出</div></div>
+          <div class="node out"><div class="n">final_state</div><div class="r">FP32，压缩成独立缓冲区</div></div>
+          <div class="node out"><div class="n">checkpoint_state</div><div class="r">任意 token 边界的 prefix checkpoint</div></div>
+        </div>
+      </div>
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>入口</span>
+        <span><i style="background:var(--accent-2)"></i>回退/旁路</span>
+        <span><i style="background:var(--blue)"></i>输出</span>
+        <span><i style="background:var(--line-2)"></i>并行准备</span>
+      </div>
+
+      <h3>三条路径的契约</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>路径</th><th>chunk / V slice</th><th>prepared 行</th><th>系数与 attention</th><th>串行段</th><th>适用</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>fast（packed BF16）</strong></td>
+              <td class="num">64 / 16</td>
+              <td>BF16 packed；beta、log-decay 单独 FP32</td>
+              <td>BF16 tile；每 chunk 一次</td>
+              <td>fused kernel 内本地 solve；1 CTA/SM，176 regs</td>
+              <td>BF16 prefill；对齐 FLA x1 精度档</td>
+            </tr>
+            <tr>
+              <td><strong>precise</strong></td>
+              <td class="num">32 / 32</td>
+              <td>FP32 行 + 2 个标量</td>
+              <td>FP32 tile；interactions / solve 分开</td>
+              <td>TF32x3 的三项乘积；FP32 累加</td>
+              <td>FP32，或需要更严格数值对照</td>
+            </tr>
+            <tr>
+              <td><strong>recurrent</strong></td>
+              <td class="num">token / tile</td>
+              <td>卷积 history</td>
+              <td>无</td>
+              <td>每 token 状态更新</td>
+              <td>decode、MTP verify、逐 token journal</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">fast 与 precise 的 chunk 宽度不同，所以“同一个 token 数”下两者的并行度、共享内存和寄存器压力都不同；后文的 32→64 对比只在 fast 路径内部成立。</p>
+
+      <h3>代码入口：选择 packed、chunk 宽度与阈值</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/gdn.py:235–245</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="235">
+          <li>    if fast is None:</li>
+          <li>        fast = os.getenv("MINISGL_GDN_CHUNK_FAST", "0") == "1"</li>
+          <li>    tokens, heads = a.shape</li>
+          <li>    bf16 = mixed_qkv.dtype == torch.bfloat16</li>
+          <li>    # BF16 fast moves Q/K/V through packed rows; the four readers then touch</li>
+          <li>    # half the bytes. beta and log-decay stay FP32 beside them.</li>
+          <li>    packed = bf16 and fast</li>
+          <li>    # The packed schedule uses 64-token chunks, which halves its serial</li>
+          <li>    # iteration count; every other path keeps the 32-token tiles.</li>
+          <li>    cb = 64 if packed else 32</li>
+          <li>    chunks = (tokens + cb - 1) // cb</li>
+        </ol>
+      </div>
+
+      <div class="note">
+        <span class="label">关键事实</span>
+        fast 的 64-token chunk 不是“把 tile 调大”这么简单：<span class="mono">static_assert(!Fast || CV == 16)</span> 要求 V slice 同时缩到 16，否则一个 64-token 状态乘积会超过寄存器/共享内存预算。这个耦合在后文 12-03 的优化里是核心。
+      </div>
+    </section>
+
+    <!-- 04 -->
+    <section id="math">
+      <h2><span class="num">04</span>算法：块内依赖怎么变成矩阵乘</h2>
+      <p class="sub">这一段和 <span class="mono">docs/gdn-cuda-kernel.md:76</span> 的推导一致。看懂这五个式子，后面的优化才有落点。</p>
+
+      <p>设一个 chunk 有 <span class="math-inline">C</span> 个 token（fast 为 64，precise 为 32），<span class="math-inline">G_i = Σ_{j≤i} log_decay_j</span>。Q、K、V 按 token 排成行，K 已归一化，Q 已含 <span class="math-inline">1/√Dk</span>。先算两个块内矩阵：</p>
+
+      <div class="formula"><span class="cm">// i &gt; j，严格下三角；对角线与上三角为 0</span>
+L[i,j] = beta[i] · exp(G[i] − G[j]) · dot(K[i], K[j])
+
+<span class="cm">// i ≥ j，包含对角线</span>
+A[i,j] =          exp(G[i] − G[j]) · dot(Q[i], K[j])</div>
+
+      <p>然后解两个单位下三角系统：</p>
+      <div class="formula">W = solve(I + L,  beta[:,None] · exp(G)[:,None] · K)
+U = solve(I + L,  beta[:,None] · V)
+
+<span class="cm">// 已知块起始状态 S0</span>
+delta = U − W · S0
+O     = exp(G)[:,None] · (Q · S0) + A · delta
+S_end = exp(G[-1]) · S0 + Kᵀ · ( exp(G[-1] − G)[:,None] · delta )</div>
+
+      <p>块内所有量（L、A、W、U）只依赖本块输入，所以<strong>所有 chunk 可以同时准备</strong>。真正的串行只剩 <span class="math-inline">S0 → delta → S_end</span> 这一条链。计算被组织成六个矩阵乘：</p>
+
+      <div class="grid-3">
+        <div class="card">
+          <h4>① QKᵀ / KKᵀ</h4>
+          <p class="small muted" style="margin-bottom:0">生成 L 与 A。它们不依赖 S0，因此可以放到垂直 grid 里，每 chunk 一次、所有 head 并行。12-03 的 64-token 版本正是把 QKᵀ 移出了串行 fused kernel。</p>
+        </div>
+        <div class="card">
+          <h4>② W·S0 / Q·S0</h4>
+          <p class="small muted" style="margin-bottom:0">同一个 S0 被两组 warp 同时使用：一组算 W·S0 得到 delta，另一组算 Q·S0。11-18 的“attention early”与 12-03 的“四 tile 宽”都在改这里。</p>
+        </div>
+        <div class="card">
+          <h4>③ A·delta / Kᵀ·delta</h4>
+          <p class="small muted" style="margin-bottom:0">delta 一旦算出来，输出项和下一状态项可以并行。11-26 的 state update/output overlap 就是把这两件事塞进同一段时间。</p>
+        </div>
+      </div>
+
+      <h3>为什么 chunkwise 仍然不是“全并行”</h3>
+      <p><span class="math-inline">S_end</span> 是下一个 chunk 的 <span class="math-inline">S0</span>，这条依赖无法被块内矩阵乘消除。所以实现里有两种极端：</p>
+      <ul>
+        <li><strong>FP32 precise</strong>：所有块先并行算 L/A/W/U，再按 chunk 顺序传边界状态，最后所有块并行出输出。中间边界状态要写回显存。</li>
+        <li><strong>BF16 fast</strong>：趁 S0 还在 shared memory，在同一个 kernel 里同时算输出和下一状态；delta 留在寄存器，不导出中间边界状态。代价是输出也随 chunk 顺序算，而不是另起一个全 chunk 并行的 output kernel。</li>
+      </ul>
+
+      <h3>任意位置 checkpoint 的公式</h3>
+      <p>chunk prefill 支持块内任意 token 的 prefix checkpoint，不只是 32 的倍数。边界 <span class="math-inline">c</span> 的状态是：</p>
+      <div class="formula">S_c = exp(G[c−1]) · S0
+    + K[:c]ᵀ · ( exp(G[c−1] − G[:c])[:,None] · delta[:c] )</div>
+      <p class="small muted">卷积状态仍取对应 history 窗口；返回前把 checkpoint/final state 压缩成独立缓冲区，避免视图保留整个 chunk boundary 缓冲区。MTP verify 因为需要逐 token journal，强制走融合递推，接受/拒绝边界语义不变。</p>
+    </section>
+
+    <!-- 05 -->
+    <section id="timeline">
+      <h2><span class="num">05</span>优化年表：每一次到底改了什么</h2>
+      <p class="sub">
+        下面按提交顺序排列。每条都尽量回答三个问题：<strong>原来的瓶颈是什么、改了什么、数字变了多少</strong>。
+        早期与 3050 的条目以 stage/算子计时为主；11-25 之后以 4090 graph 为主。没有可靠数字的改动明确标“定性”。
+      </p>
+
+      <div class="filters" role="group" aria-label="按测量平台筛选">
+        <button class="filter active" data-filter="all" type="button">全部 <span class="count" id="cntAll"></span></button>
+        <button class="filter" data-filter="3050" type="button">3050 <span class="count" id="cnt3050"></span></button>
+        <button class="filter" data-filter="4090" type="button">4090 <span class="count" id="cnt4090"></span></button>
+        <button class="filter" data-filter="fix" type="button">修正/实验 <span class="count" id="cntFix"></span></button>
+        <button class="filter" data-filter="early" type="button">早期 <span class="count" id="cntEarly"></span></button>
+      </div>
+
+      <div class="timeline" id="timelineList">
+
+        <article class="t-item" data-track="early" data-kind="early">
+          <div class="t-date">2026-10-08<br>10-09</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">78277dc</span><span class="hash">756d949</span><span class="tag early">早期</span><span class="tag measured">实测</span></div>
+            <h3>先把逐 token 的 PyTorch 算子合成融合 CUDA 递推，再写 32-token Tensor Core chunk</h3>
+            <p>融合递推把卷积、SiLU、Q/K norm、门控、状态更新和输出归一化收进少数 kernel；chunk 版本把块内交互与 WY 三角系统按 chunk 并行，边界状态按 chunk 传递。主要矩阵乘显式使用 WMMA，不是只开全局 TF32。</p>
+            <div class="kpis"><span class="kpi">chunk vs 融合递推：<b>1.04×</b> @512–2048</span><span class="kpi">32 token：<b>0.55×</b></span><span class="kpi">128 token：<b>0.92×</b></span></div>
+            <div class="why"><strong>为什么收益这么小：</strong>块内仍有逐行三角求解、多个 workspace、6 次 kernel 启动和大量 shared memory 搬运；TF32x3 还要做三项乘积。Tensor Core 的收益被这些开销抵消，短段尤其明显。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="early" data-kind="early">
+          <div class="t-date">2026-10-13</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">97e2994</span><span class="hash">da8327e</span><span class="hash">f34ae60</span><span class="tag early">早期</span><span class="tag qual">定性</span></div>
+            <h3>把累加器与状态更新流水起来，prepare 改成 tile，融合 BF16 状态与输出</h3>
+            <p>这一步没有留下可横向比较的 µs，但定下了后面所有 fast 路径的骨架：输出矩阵乘和状态更新不再各走一趟完整读写；累加器在寄存器里连续消费；prepare 从逐 token 改成 tile 级；workspace 开始收紧。</p>
+            <p class="small muted" style="margin-bottom:0"><strong>读法：</strong>这类“定性”提交是后续数字收益的前提，不能因为它们没有单轮数据就忽略。</p>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-16</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">cf7f008</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−13.2%</span></div>
+            <h3>转置改 tile、BF16 打包、融合状态与输出：3588 → 3114 µs</h3>
+            <p>三件事同时发生：<strong>chunk_history</strong> 用 64×64 tile 在 GPU 内转置，读写两侧都按扇区合并，转置从 824 µs 降到约 93 µs；prepared 行从 FP32 改成 BF16 packed，峰值从 50.6 MB 降到 25.3 MB；fused kernel 在 S0 还在 shared memory 时同时算输出和下一状态。</p>
+            <div class="kpis"><span class="kpi">stage：<b>3588 → 3114 µs</b></span><span class="kpi">graph e2e：<b>4141 → 3053 µs</b></span><span class="kpi">FLA gap：<b>3.93× → 2.47×</b></span></div>
+            <div class="why"><strong>机制：</strong>转置减少 global 往返；BF16 打包让四个读者各少读一半字节；融合状态/输出避免把中间边界状态写回显存。e2e 降幅（−26.3%）大于 stage（−13.2%），说明 graph 还吃到了启动次数减少的收益。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-16</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">69f5b97</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−5.1%</span></div>
+            <h3>prepare 改成“一线程一卷积通道”，history 行加 padding，packed 路径用 MUFU.TANH</h3>
+            <p>每个线程负责本 head 的一个卷积通道（Q/K/V 依次排列），4 个 tap 从 padding 过的 history 行上以 16 字节向量读进寄存器，一个通道只发 3 条 load，而不是 19 条；相邻 token 复用同一个窗口。Q/K 的每 token 平方和先在 warp 内 shuffle 归约，再经 shared memory 按 warp 求和。</p>
+            <div class="kpis"><span class="kpi">history+prepare：<b>845.4 → 674.0 µs</b></span><span class="kpi">stage total：<b>2954 µs</b></span><span class="kpi">graph e2e：<b>2915 µs</b></span></div>
+            <div class="why"><strong>机制：</strong>减少 load 指令和重复窗口读取；只含 V 通道的 warp 跳过 shuffle；SiLU 在 packed BF16 fast 路径用 <span class="mono">tanh.approx.f32</span> 一条 MUFU 代替 exp+rcp，出口按 BF16 round，所以误差不进入最终 FP32 状态。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-17</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">bd70f60</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−8.0%</span></div>
+            <h3>shared memory staging 全向量化：fused 1425.6 → 1190.3 µs</h3>
+            <p>copies 改成 <span class="mono">uint4</span>，tile 的读、写、边界都按 16 字节对齐；寄存器上限从 128 收紧到 120，避免不必要的重物化。stage total 从 2719 继续下降。</p>
+            <div class="kpis"><span class="kpi">fused：<b>1425.6 → 1190.3 µs</b></span><span class="kpi">stage total：<b>2719 µs</b></span></div>
+            <div class="why"><strong>机制：</strong>不是少做数学，而是让每次 shared store/load 搬运 4 个 float。对齐后编译器可以把一串标量操作合成向量操作。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-17</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">7f04c15</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−6.9%</span></div>
+            <h3>interaction / solve tile 降到 BF16，K 方向用 16 宽：361.8 → 171.6 µs</h3>
+            <p>L/A 的 shared tile 改成 BF16，WMMA 的 K 维从 8 改成 16；interactions 时间减半，静态 shared memory 从 34 KB 降到 17.7 KB，寄存器从 204 降到 84。最终 stage total 2530 µs，graph 对 FLA 从 2.21× 降到 1.97×。</p>
+            <div class="kpis"><span class="kpi">interactions：<b>361.8 → 171.6 µs</b></span><span class="kpi">smem：<b>34 → 17.7 KB</b></span><span class="kpi">regs：<b>204 → 84</b></span></div>
+            <div class="why"><strong>机制：</strong>这些 tile 只读、不反馈到状态，BF16 足够；K=16 让 WMMA 一次吃更多元素。省下的 smem/regs 又让后面的 CTA residency 和流水有空间。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-17</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">074b106</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−3.6%</span></div>
+            <h3>Q/K 平方和改成 warp 分工：669.8 → 587.6 µs</h3>
+            <p>prepare 里每个 token 的 Q/K 平方和不再让所有通道一起等，而是按 warp 拆分归约；history+prepare 从 669.8 降到 587.6 µs，stage total 2438 µs，graph 2.03× FLA。</p>
+            <div class="why"><strong>机制：</strong>把跨通道归约的临界路径缩短；只含 V 的 warp 不参与 shuffle，避免陪跑。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-17</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">004dc48</span><span class="hash">8884144</span><span class="hash">0f7abeb</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−1.8% ~ −15.3%</span></div>
+            <h3>四条累加链交错、panel 向量化、attention load 提前</h3>
+            <p>四条归约链交错后，history_prepare 从 583 降到 556 µs；fused 的 panel 向量化从 1185.9 降到 1004.8 µs；再把 attention load 提前、S0 的 barrier 减半，到 987.2 µs。102 项测试通过。</p>
+            <div class="kpis"><span class="kpi">interleave：<b>583 → 556 µs</b></span><span class="kpi">panel vector：<b>1185.9 → 1004.8 µs</b></span><span class="kpi">attention early：<b>1004.8 → 987.2 µs</b></span></div>
+            <div class="why"><strong>机制：</strong>ILP 让四条归约链互相填延迟；panel 向量化减少指令数；attention load 提前把 global 延迟藏到前一阶段的计算里。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">d30afe0</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−8.5%</span></div>
+            <h3>阶段 profiling 发现：97% 时间在标量/逐元素，不在 Tensor Core</h3>
+            <p>文档记录 stage total 2402 → 2198 µs，约为 FLA 的 54.2%。向量化把指令数砍了 39%，时间却只降 17%；stall 从“等指令发射”转成“等 shared / 等 global”。这说明继续堆 MMA 不划算，应该先处理搬运和依赖。</p>
+            <div class="warn" style="margin-bottom:0"><span class="label">重要</span>54.2% 是这一阶段的数字，不是最终值。后续 80.7% 的对比使用了不同的 FLA 基线，不能把两个百分比直接相减当作“同一分母下的提升”。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">dcdc8e9</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−1.4% ~ −3.3%</span></div>
+            <h3>Q tile 加宽、prepare staging 细调：fused 993 → 960 µs</h3>
+            <p>Q 的 tile 加宽后，WMMA 一次消费更多 Q 行，fused 从 993 降到 960 µs；prepare 的两组 staging 从 556.8/509.1 降到 548.9/499.7 µs。没有改算法，只是减少 shared memory 的往返次数。</p>
+            <div class="why"><strong>机制：</strong>加宽 tile 提升每次 MMA 的有效工作量；prepare 的收益来自更连续的 staging，而不是更多指令级并行。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">83c6cf3</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−5.1%</span></div>
+            <h3>把 staging 与上一段计算重叠：fused 961.4 → 912.5 µs</h3>
+            <p>stage total 降到 2046 µs，约为 FLA 的 59.7%。这一步开始把“准备下一段操作数”从串行等待改成与当前计算重叠，是后续 prefetch 思路的前身。</p>
+            <div class="why"><strong>机制：</strong>shared staging 不再等当前段全部算完才启动；只要下一段依赖已经满足，就提前发 load/store。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">c4eba11</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−25.1%</span></div>
+            <h3>solve 的 panel staging 重排：333.8 → 250.0 µs</h3>
+            <p>三角求解仍是块内逐行消元、各特征列并行，但 staging 的读写顺序改成 panel 连续，减少了 shared bank conflict 和重复搬运。</p>
+            <div class="why"><strong>机制：</strong>solve 的瓶颈不在浮点，而在每一行都要把历史值搬来搬去；改变 panel 布局比换指令更有效。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">e1141ba</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−13.4%</span></div>
+            <h3>prepare 拆成 3 个 CTA、权重提升、归约缩短：553.2 → 479.6 µs</h3>
+            <p>prepare 被拆成 3 个 CTA 并行处理 Q、K、V；可学习权重提前到寄存器；平方和归约再缩短。round 10 的 stage total 是 1957.3 µs，其中 history_prepare 479.6、interactions 168.0、solve 244.1、fused 909.6、norm 156.0。</p>
+            <div class="kpis"><span class="kpi">prepare：<b>553.2 → 538.9 → 479.6 µs</b></span><span class="kpi">stage total：<b>1957.3 µs</b></span></div>
+            <div class="why"><strong>机制：</strong>原来一个 CTA 里 Q/K/V 串行；拆开后三个 SM 可以同时干活。权重提升减少重复 global load，归约缩短直接砍临界路径。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">65a8a08</span><span class="tag g3050">3050</span><span class="tag qual">定性</span></div>
+            <h3>把 gated norm 的并行粒度再拆细（4 halves）</h3>
+            <p>输出归一化原本是一个 CTA 处理 4 行；改成 4 个 half 任务后，4 行可以更早并行完成，减少 fused kernel 尾部的等待。没有单独记录 µs，但它是 round 10 之后总时间继续下降的一部分。</p>
+            <div class="why"><strong>机制：</strong>归一化不是纯尾部工作；把它拆细后，它可以和下一个 chunk 的准备重叠。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">ca67ffa</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−2.3%</span></div>
+            <h3>L/A 的 shared tile 再降到 BF16：interactions 168.9 → 146.2 µs</h3>
+            <p>interactions 从 168.9 降到 146.2 µs，solve 从 244.4 降到 237.7 µs，stage total 1912 µs；graph 约为 FLA 的 72.6%，min-vs-min 70.4%。</p>
+            <div class="why"><strong>机制：</strong>与 7f04c15 同一条思路：只读 tile 用 BF16，状态仍 FP32。区别是这次连 solve 消费的 L 也一起降了，所以 solve 也有小幅收益。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">8975080</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−3.6%</span></div>
+            <h3>把本地 solve 融进 fused kernel，删掉 interactions + solve 两个 kernel</h3>
+            <p>fused kernel 不再读外部算好的 W/U，而是在 64×64 coefficient tile 上本地做三角求解：对角块标量前代，非对角块用 MMA 合成。interactions 和 solve 两个阶段被完全删除，stage total 1843.3 µs，fused 约 1211.0 µs。</p>
+            <div class="kpis"><span class="kpi">stage total：<b>1957.3 → 1843.3 µs</b></span><span class="kpi">FLA：<b>68.7% 均值 / 75.3% min</b></span><span class="kpi">误差：<b>约 1 个 BF16 ulp</b></span></div>
+            <div class="why"><strong>机制：</strong>省掉两个 kernel 的启动、两次 global 中间结果和一次完整 round-trip。串行段变长了一点，但总时间更短。102 项测试通过。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">75830f8</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−3.3%</span></div>
+            <h3>把 attention tile 的发射提前：fused 1211.0 → 1171.4 µs</h3>
+            <p>output 的 attention 乘积不必等状态更新全部完成；把它的 issue 提前，让 MMA 与后续 state 计算重叠。stage total 1807.0 µs。</p>
+            <div class="why"><strong>机制：</strong>WMMA 的延迟可以被独立工作填掉；前提是操作数已经就绪，且不破坏状态依赖。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">b78ecd8</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta warn">−5.7% ~ −9.7%（噪声大）</span></div>
+            <h3>两段流水：一半 chunk 在一个 stream，另一半在另一个 stream</h3>
+            <p>把序列切成两半，各自跑一条流水，再在末尾把状态接起来。p50 从 1886–1909 µs 降到 1704 µs（第二次跑是 1806，噪声很大），min 从 1668 降到 1654 µs；跨 stream 重叠约 153 µs。</p>
+            <div class="kpis"><span class="kpi">p50：<b>~1900 → 1704 µs</b></span><span class="kpi">min：<b>1668 → 1654 µs</b></span><span class="kpi">regs：<b>127 / 2 CTA = 65,024</b></span></div>
+            <div class="why"><strong>代价：</strong>127 regs × 2 CTA × 256 线程已经顶到 65,536 的寄存器文件上限，没有空间再做更多重叠。这个限制直接引出了后面的“四片”和“160/176 regs”。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">be56654</span><span class="hash">f7d8ef6</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta">−9.6%</span></div>
+            <h3>四片流水 + prologue 缩到 61 µs + 直接从 mixed 做卷积</h3>
+            <p>把每半再切成两片，四片可以更细地重叠；prologue 从 243 µs 降到 61 µs。随后 packed 路径不再写 12.6 MB history 再读回，而是直接从 token-major 的 mixed 做因果窗口卷积，去掉一次写和一次读。</p>
+            <div class="kpis"><span class="kpi">prologue：<b>243 → 61 µs</b></span><span class="kpi">串行 total：<b>1807 → 1634 µs</b></span><span class="kpi">实测：<b>~1517 µs</b></span></div>
+            <div class="why"><strong>机制：</strong>prologue 缩短让更多时间进入重叠区；直读 mixed 去掉 25.2 MB 的 global 往返。代价是卷积必须按 slice 的因果窗口正确取边界，后来的 8d04a1f 修正了这里的越界/错位。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="3050" data-kind="perf">
+          <div class="t-date">2026-11-18</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">18ed4b3</span><span class="tag g3050">3050</span><span class="tag measured">实测</span><span class="delta flat">p50 = 80.7% FLA 速度</span></div>
+            <h3>Q/K 按 key head 去重：prepared 从 6144 降到 3072 个 BF16 值/token</h3>
+            <p>GQA 下多个 value head 共享同一个 key head。prepared 不再为每个 value head 重复存 Q/K，而是每个 key head 只存一份；prepare 的 Q/K 工作量降到约 1/4。</p>
+            <div class="kpis"><span class="kpi">2048 p50：<b>1521 µs</b> vs FLA 1228</span><span class="kpi">2048 min：<b>80.4%</b></span><span class="kpi">512：<b>~80%</b></span><span class="kpi">128：<b>65.6%</b></span></div>
+            <div class="why"><strong>机制：</strong>既减少 prepared 的写入量，也减少四个读者的读取量；Q/K 的 conv、norm、平方和都只做一次。128 token 仍受固定开销影响，所以比例更低。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="fix" data-kind="fix">
+          <div class="t-date">2026-11-20</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">f8de526</span><span class="tag fix">修正</span><span class="tag qual">定性</span></div>
+            <h3>接受 padding 过的 history 行和 packed tile，保证写者/读者 stride 一致</h3>
+            <p>history 行统一 padding 到 8 的倍数再加 32 列；写者（<span class="mono">chunk_history</span>、Python 侧 3 列 conv state）和读者必须使用同一个 <span class="mono">history_stride</span>。这个修正让 packed tile 和带 padding 的 history 能被 CUDA 路径正确接受，为后续直读 mixed 与 64-token chunk 铺路。</p>
+            <div class="why"><strong>机制：</strong>这类 stride/layout 契约不直接产生 µs，但不一致会让 fast 路径直接算错或退回慢路径；它属于“性能的前提”。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090 fix" data-kind="fix">
+          <div class="t-date">2026-11-25</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">8d04a1f</span><span class="tag g4090">4090</span><span class="tag fix">修正</span><span class="tag measured">实测</span><span class="delta warn">T=4096: −55.1%</span></div>
+            <h3>修正 packed fast path 的因果卷积窗口：T=4096 从 1701 → 764 µs</h3>
+            <p>packed 路径直接读 mixed 后，卷积必须对每个 slice 取“以当前 token 结尾”的 4-tap 因果窗口。旧实现按 slice 起点读行，导致窗口整体偏移 W−1；切片启动还会把 carry 带过片边界。修正后每片按自己的因果窗口卷积，并与 precise 路径逐 chunk 对齐。</p>
+            <div class="kpis"><span class="kpi">T=4096：<b>1701 → 764 µs</b></span><span class="kpi">fast 误差：<b>4.2e−3</b></span><span class="kpi">precise 误差：<b>7.2e−3</b></span><span class="kpi">测试：<b>74 passed</b></span></div>
+            <div class="why"><strong>这是修正，不是纯优化。</strong>它同时改变了数值正确性和性能；把它当成“某个调参让 kernel 变快 2×”会误读历史。也说明直读 mixed 的收益必须建立在正确的窗口语义上。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-25</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">38b9a1a</span><span class="hash">08209f2</span><span class="tag g4090">4090</span><span class="tag qual">定性</span></div>
+            <h3>每个 chunk 的 row scalars 只推导一次，并移出 warp 0 的 barrier 路径</h3>
+            <p>之前 4 个 V-slice CTA 都要各自重算同一组 row scalar，而且 warp 0 在去 barrier 之前还要等这些标量。现在由一个 CTA 推导并写入 <span class="mono">chunk_scale</span>，其他 CTA 直接读；warp 0 的路径也不再被标量计算挡住。</p>
+            <div class="why"><strong>机制：</strong>减少重复的 exp/累加和一次隐式串行。这个改动没有单独的数字，但为后面的“提前一个 chunk 取标量”铺好了数据布局。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-25</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">3d041a0</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">serial body −22.5% 时间</span></div>
+            <h3>寄存器上限 120 → 160：不再为了“2 CTA/SM”牺牲串行段</h3>
+            <p>实测 120 regs 时串行 chunk body 比 160 regs 慢 29%。这个 launch 只需要 1 CTA/SM，所以 160 regs 不损失 occupancy；省下的重物化（rematerialization）和 spill 直接变成串行段的速度。后续 a80a1c9 进一步把上限设到 176。</p>
+            <div class="kpis"><span class="kpi">1 CTA/SM：<b>足够</b></span><span class="kpi">串行 body：<b>−22.5% 时间</b></span></div>
+            <div class="why"><strong>机制：</strong>“占用率越高越好”在这里是错的。这个 kernel 的瓶颈是单 CTA 内的依赖链，不是 SM 上同时驻留多少 CTA；给寄存器反而减少指令和等待。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-25</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">5740fba</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−2.2% ~ −2.7%</span></div>
+            <h3>预取下一 chunk 的 K/Q 行和第一个 V 寄存器</h3>
+            <p>在当前 chunk 还在算的时候，把下一个 chunk 的 K/Q 行和第一个 V 的 <span class="mono">float4</span> 读进寄存器。2048-token 从 266.5 降到 260.6 µs，4096 从 521.6 降到 507.5 µs。</p>
+            <div class="why"><strong>机制：</strong>把 global load 的延迟藏到当前 chunk 的算术后面；160 regs 之后寄存器不再是最紧的限制，所以能多养一组 prefetch 寄存器。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-26</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">2c6dfc2</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−5.3%</span></div>
+            <h3>用 ldmatrix 装载转置的 MMA 操作数</h3>
+            <p>Kᵀ、Wᵀ 这类转置操作数不再逐元素从 shared memory 取，而是用 <span class="mono">ldmatrix</span> 按 8×8 片段装载。2048-token 从 270.2 降到 255.8 µs；4096 从 547.9 降到 519.4 µs。</p>
+            <div class="kpis"><span class="kpi">512：<b>79.1 → 75.1</b></span><span class="kpi">1024：<b>142.6 → 135.0</b></span><span class="kpi">2048：<b>270.2 → 255.8</b></span><span class="kpi">4096：<b>547.9 → 519.4</b></span></div>
+            <div class="why"><strong>机制：</strong>一条 ldmatrix 指令装载多个 fragment，减少 shared load 指令数和 bank conflict；转置布局由硬件指令处理，不再靠标量重排。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-26</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">b9f20c4</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−2.9%</span></div>
+            <h3>state update 与 output product 重叠：255.8 → 248.5 µs</h3>
+            <p>输出项 <span class="mono">Q·S0 + A·delta</span> 和状态项 <span class="mono">Kᵀ·delta</span> 不必严格分两段；把状态累加拆到 attention 之后的空隙里，用不同 warp 分工，减少尾部等待。</p>
+            <div class="why"><strong>机制：</strong>两者都依赖 delta，但彼此不依赖；只要共享内存/寄存器不冲突，就可以让 MMA 和 FMA 交错。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-26</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">50c3625</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−3.3%</span></div>
+            <h3>每个 chunk 发布一份 BF16 state mirror，并把 solve 分块</h3>
+            <p>整个 128 行的 FP32 状态在每个 chunk 转成一份 BF16 mirror，state 乘积直接读 mirror；同时把 solve 按块拆开，减少全局 barrier。2048-token 从 248.8 降到 240.7 µs。</p>
+            <div class="why"><strong>机制：</strong>避免两个 64 行状态乘积各自做一次 staging + barrier；状态仍然 FP32 保存，mirror 只是只读副本。BF16 mirror 节省的是 shared memory 带宽和同步次数，不是状态精度。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-26</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">67de4ad</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−4.0%</span></div>
+            <h3>coefficient tile 一次性为所有 chunk 推导，放进垂直 grid</h3>
+            <p>coefficient tile 只依赖本 chunk 的 L，不依赖 S0，所以不必在串行 fused kernel 里逐 chunk 算。改由一个垂直 grid 的 kernel 为所有 chunk 并行推导，fused kernel 只读结果。2048-token 从 240.7 降到 231.1 µs。</p>
+            <div class="why"><strong>机制：</strong>把“可并行的准备”从“串行链”里拿出去。这和 8975080 的本地 solve 看似相反，其实是分工：本地 solve 省掉 kernel round-trip；但当 coefficient 可以完全并行时，把它移出串行段更划算。最终 64-token 版本又用“每 chunk 一次、并行 grid”重新算了 QKᵀ。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-26</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">75232ac</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−2.3% ~ −3.4%</span></div>
+            <h3>row scalars 和 coefficient tile 提前一个 chunk 取</h3>
+            <p>row scalar 和 inverse tile 是每个 chunk 启动前最后一批依赖 load；它们要喂给 shared store，而第一个 barrier 就在等这些 store。提前一个 chunk 取，就把这段延迟折进上一个 chunk 的算术。2048 从 230.9 降到 225.7 µs，4096 从 470.3 降到 454.5 µs。</p>
+            <div class="kpis"><span class="kpi">2048：<b>230.9 → 225.7 µs</b></span><span class="kpi">4096：<b>470.3 → 454.5 µs</b></span></div>
+            <div class="why"><strong>机制：</strong>与 K/Q/V 的 prefetch 同一逻辑：把“下一个 chunk 才能开始的 load”移到当前 chunk 的尾部，让 barrier 不再空等。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-11-26</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">e2fa49b</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">自适应</span></div>
+            <h3>流水切片只在 3072 token 以上启用</h3>
+            <p>切片不是免费的：每片都有 prologue、边界状态 round-trip 和额外 launch。实测 512/1024/2048 token 下，单个 fused kernel 反而比切片快 21%/12%/5%；4096 才打平。于是把门限设成 <span class="mono">tokens ≥ 96 × TCB</span>：当时 TCB=32，即 3072。</p>
+            <div class="warn" style="margin-bottom:0"><span class="label">注意</span>12-03 把 fast 的 TCB 改成 64 后，这个门限自动变成 <b>6144</b>。所以今天的 4096-token fast 路径<strong>不会</strong>切片；代码注释里“3072”只对 precise/旧配置成立。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-12-03</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">a80a1c9</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−12.7%</span></div>
+            <h3>64-token chunk + 并行 tile 推导：191.7 → 167.4 µs</h3>
+            <p>CFB=64 把串行迭代次数减半；state 乘积沿 chunk 方向从 2 个 16-token tile 变成 4 个 tile，8 个 warp 都有活干；CV 同时缩到 16，保证 64-token 状态乘积放得下。QKᵀ 放到垂直 grid 里每 chunk 只算一次；下一状态的 S0 直接从刚写出的 tile 发布，不再绕一圈。</p>
+            <div class="kpis"><span class="kpi">2048：<b>191.7 → 167.4 µs</b></span><span class="kpi">vs FLA 118.7：<b>1.61× → 1.41×</b></span><span class="kpi">寄存器：<b>176</b></span></div>
+            <div class="why"><strong>机制：</strong>这不是“把 32 改成 64”一行参数。chunk 变宽后，状态 tile 数、warp 分工、shared memory 布局、coefficient/attention 的 grid 都要一起改；CV 从 32 降到 16 是让 64-token 块仍然放得下的必要条件。</div>
+          </div>
+        </article>
+
+        <article class="t-item" data-track="4090" data-kind="perf">
+          <div class="t-date">2026-12-03</div>
+          <div class="t-body">
+            <div class="t-head"><span class="hash">b0d871f</span><span class="tag g4090">4090</span><span class="tag measured">实测</span><span class="delta">−17.5 µs @4096</span></div>
+            <h3>把 delta 收窄进已经死掉的 coefficient tile，去掉一次 barrier</h3>
+            <p>solve 完成后，coefficient tile 里的一列已经不再被使用；delta 直接写进这块“死掉”的空间，而不是另开一块 shared buffer。这样少一次 barrier，也多出一块 output scratch。4096 上再省 17.5 µs，1024/2048 基本持平。</p>
+            <div class="kpis"><span class="kpi">4096：<b>−17.5 µs</b></span><span class="kpi">1024/2048：<b>wash</b></span><span class="kpi">最终：<b>core 1.17× / e2e 1.43× FLA</b></span></div>
+            <div class="why"><strong>机制：</strong>典型的 shared memory 生命周期复用：同一块内存在不同阶段承担不同角色，省掉分配、清零和同步。它只在长序列上明显，因为短序列的 barrier 成本占比更低。</div>
+          </div>
+        </article>
+
+      </div>
+
+      <div class="note">
+        <span class="label">时间线缺口</span>
+        12-03 的基线 191.7 µs 并不是 11-26 的 225.7 µs 直接延续；中间还有 CV 32→16、布局和其他未逐条记录的调整。所以不要画一条“225.7 → 191.7”的连续折线，也不要把这两个数的差值全部归给 64-token chunk。
+      </div>
+    </section>
+
+    <!-- 06 -->
+    <section id="numbers">
+      <h2><span class="num">06</span>数据：每一轮到底换了多少</h2>
+      <p class="sub">先看两张“总时间”轨迹，再看 stage 分解和 FLA 比例。所有表格都保留原始口径；不同表之间不要直接做加减。</p>
+
+      <h3>3050 stage total（越低越好）</h3>
+      <div class="bars" aria-label="3050 stage total 轨迹">
+        <div class="bar-row"><span class="bar-label">11-16 baseline</span><div class="bar-track"><span class="bar-fill amber" style="width:100%"></span></div><span class="bar-val">3588</span></div>
+        <div class="bar-row"><span class="bar-label">cf7f008</span><div class="bar-track"><span class="bar-fill amber" style="width:86.8%"></span></div><span class="bar-val">3114</span></div>
+        <div class="bar-row"><span class="bar-label">69f5b97</span><div class="bar-track"><span class="bar-fill amber" style="width:82.3%"></span></div><span class="bar-val">2954</span></div>
+        <div class="bar-row"><span class="bar-label">bd70f60</span><div class="bar-track"><span class="bar-fill amber" style="width:75.8%"></span></div><span class="bar-val">2719</span></div>
+        <div class="bar-row"><span class="bar-label">7f04c15</span><div class="bar-track"><span class="bar-fill amber" style="width:70.5%"></span></div><span class="bar-val">2530</span></div>
+        <div class="bar-row"><span class="bar-label">074b106</span><div class="bar-track"><span class="bar-fill amber" style="width:67.9%"></span></div><span class="bar-val">2438</span></div>
+        <div class="bar-row"><span class="bar-label">11-18 起点</span><div class="bar-track"><span class="bar-fill amber" style="width:61.3%"></span></div><span class="bar-val">2198</span></div>
+        <div class="bar-row"><span class="bar-label">round 10</span><div class="bar-track"><span class="bar-fill amber" style="width:54.6%"></span></div><span class="bar-val">1957</span></div>
+        <div class="bar-row"><span class="bar-label">round 11</span><div class="bar-track"><span class="bar-fill amber" style="width:51.4%"></span></div><span class="bar-val">1843</span></div>
+        <div class="bar-row"><span class="bar-label">attention early</span><div class="bar-track"><span class="bar-fill amber" style="width:50.4%"></span></div><span class="bar-val">1807</span></div>
+        <div class="bar-row"><span class="bar-label">double stream</span><div class="bar-track"><span class="bar-fill amber" style="width:47.5%"></span></div><span class="bar-val">1704</span></div>
+        <div class="bar-row"><span class="bar-label">direct conv</span><div class="bar-track"><span class="bar-fill amber" style="width:42.3%"></span></div><span class="bar-val">1517</span></div>
+        <div class="bar-row"><span class="bar-label">Q/K dedup p50</span><div class="bar-track"><span class="bar-fill amber" style="width:42.4%"></span></div><span class="bar-val">1521</span></div>
+      </div>
+      <p class="table-note">单位 µs；1517 与 1521 是不同轮次的 p50/实测，差异在噪声范围内，不应当作“Q/K 去重让 p50 变慢”。double stream 的 p50 1704 也有噪声（第二次跑 1806），不要把它当成稳定的 −5.7%。纵轴是同一 3050 设备的 stage/算子口径，但 11-18 后半段与 11-16 的 kernel 组成已经不同（solve 被融进 fused），所以只能看总量趋势，不能逐项相加比较。</p>
+
+      <h3>3050 分阶段：baseline vs round 10</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>阶段</th><th class="num">11-16 baseline</th><th class="num">round 10（11-18）</th><th class="num">变化</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>history + prepare</td><td class="num">902.2</td><td class="num">479.6</td><td class="num">−46.8%</td><td>tile 转置、通道卷积、3 CTA 拆分、权重提升</td></tr>
+            <tr><td>interactions</td><td class="num">403.7</td><td class="num">168.0</td><td class="num">−58.4%</td><td>BF16 tile、K=16、向量 staging</td></tr>
+            <tr><td>solve</td><td class="num">392.0</td><td class="num">244.1</td><td class="num">−37.7%</td><td>panel staging、BF16 L/attn</td></tr>
+            <tr><td>fused state + output</td><td class="num">1724.3</td><td class="num">909.6</td><td class="num">−47.2%</td><td>prefetch、向量化、BF16 mirror 的前身</td></tr>
+            <tr><td>gated norm</td><td class="num">159.0</td><td class="num">156.0</td><td class="num">−1.9%</td><td>4 行/CTA，变化不大</td></tr>
+            <tr class="total"><td>stage total</td><td class="num">3588</td><td class="num">1957</td><td class="num">−45.5%</td><td>round 10 的 interactions/solve 仍独立</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">baseline 各阶段为四舍五入后的记录值，直接相加为 3581 µs；文档/benchmark 记录的总和是 3588 µs。以记录的总和为准，不把 7 µs 的差异解释成某个 kernel。</p>
+
+      <p>round 11 之后，interactions 和 solve 被本地化进 fused kernel，因此不能再按上表的同名阶段比较。最终 2048-token 的 fused 约 1183 µs，prepare 约 300 µs，norm 约 151 µs，总时间稳定在 1517–1521 µs 的 p50 量级；这里的“fused”已经包含原先 interactions/solve 的工作。</p>
+
+      <h3>4090 graph：2048-token 的每一步</h3>
+      <div class="bars" aria-label="4090 2048 graph 轨迹">
+        <div class="bar-row"><span class="bar-label">11-26 起点</span><div class="bar-track"><span class="bar-fill violet" style="width:100%"></span></div><span class="bar-val">270.2</span></div>
+        <div class="bar-row"><span class="bar-label">ldmatrix</span><div class="bar-track"><span class="bar-fill violet" style="width:94.7%"></span></div><span class="bar-val">255.8</span></div>
+        <div class="bar-row"><span class="bar-label">overlap state</span><div class="bar-track"><span class="bar-fill violet" style="width:92.0%"></span></div><span class="bar-val">248.5</span></div>
+        <div class="bar-row"><span class="bar-label">BF16 mirror</span><div class="bar-track"><span class="bar-fill violet" style="width:89.1%"></span></div><span class="bar-val">240.7</span></div>
+        <div class="bar-row"><span class="bar-label">coeff all chunks</span><div class="bar-track"><span class="bar-fill violet" style="width:85.5%"></span></div><span class="bar-val">231.1</span></div>
+        <div class="bar-row"><span class="bar-label">prefetch scalars</span><div class="bar-track"><span class="bar-fill violet" style="width:83.5%"></span></div><span class="bar-val">225.7</span></div>
+        <div class="bar-row"><span class="bar-label">12-03 基线*</span><div class="bar-track"><span class="bar-fill violet" style="width:70.9%"></span></div><span class="bar-val">191.7</span></div>
+        <div class="bar-row"><span class="bar-label">64-token chunk</span><div class="bar-track"><span class="bar-fill violet" style="width:61.9%"></span></div><span class="bar-val">167.4</span></div>
+      </div>
+      <p class="table-note">* 191.7 µs 是 12-03 提交前的基线，包含 11-26 之后未逐条列出的中间调整（例如 CV 32→16），不能理解为 225.7 直接减去某个提交。167.4 µs 对 FLA 118.7 µs 是 1.41×；核心代数部分约 1.17×，端到端约 1.43×。单位 µs，越低越好。</p>
+
+      <h3>ldmatrix 的 token sweep</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">tokens</th><th class="num">before</th><th class="num">after</th><th class="num">变化</th><th>备注</th></tr></thead>
+          <tbody>
+            <tr><td class="num">512</td><td class="num">79.1</td><td class="num">75.1</td><td class="num">−5.1%</td><td>固定开销占比仍高</td></tr>
+            <tr><td class="num">1024</td><td class="num">142.6</td><td class="num">135.0</td><td class="num">−5.3%</td><td>与 2048 接近的百分比</td></tr>
+            <tr><td class="num">2048</td><td class="num">270.2</td><td class="num">255.8</td><td class="num">−5.3%</td><td>后续优化都以此为基线</td></tr>
+            <tr><td class="num">4096</td><td class="num">547.9</td><td class="num">519.4</td><td class="num">−5.2%</td><td>长序列仍线性增长</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">单位 µs。ldmatrix 的收益在不同长度上很稳定（约 5%），说明它减少的是每次 MMA 前的固定 shared load 成本，而不是某个与长度相关的项。</p>
+
+      <h3>3050 对 FLA 的比例：为什么不能连成一条线</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时点</th><th class="num">记录值</th><th>口径</th><th>读法</th></tr></thead>
+          <tbody>
+            <tr><td>11-18 起点</td><td class="num">54.2%</td><td>stage/算子，FLA 基线随轮次</td><td>阶段值，不是最终值</td></tr>
+            <tr><td>83c6cf3</td><td class="num">59.7%</td><td>stage total 2046 µs</td><td>prepare/solve 仍分离</td></tr>
+            <tr><td>round 11</td><td class="num">68.7% 均值 / 75.3% min</td><td>stage 1843.3 µs</td><td>本地 solve 已生效</td></tr>
+            <tr><td>ca67ffa</td><td class="num">72.6% e2e / 70.4% min</td><td>stage 1912 µs，FLA 基线不同</td><td>与 70.4% 同一轮的两种统计</td></tr>
+            <tr><td>18ed4b3</td><td class="num">80.7% p50 / 80.4% min</td><td>2048 p50 1521 vs FLA 1228</td><td>Q/K 去重之后</td></tr>
+            <tr><td>12-03</td><td class="num">1.41× 时间</td><td>2048 167.4 vs FLA 118.7</td><td>换成“倍率”口径</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="warn">
+        <span class="label">分母不同</span>
+        FLA 的 benchmark 默认不含它自己的 prep；把“mini 全链 / FLA 仅 chunk”算出来是 48.4%，排除 prep 后是 64.5%，只比 chunk 代数时是 70.4%。这三个数是三种分母，不能混着引用。最终 1.17× core / 1.43× e2e 也是两个分母。
+      </div>
+    </section>
+
+    <!-- 07 -->
+    <section id="mechanisms">
+      <h2><span class="num">07</span>五个关键机制：为什么这些 µs 能被拿掉</h2>
+      <p class="sub">把时间线里的改动归类，会发现它们反复在做五件事。理解这五件事，比记住每个 commit hash 更有用。</p>
+
+      <h3>机制一：把串行段压到最小，而不是把矩阵乘做大</h3>
+      <div class="grid-2">
+        <div class="card">
+          <p class="small muted">chunkwise 的并行度已经很高；真正的瓶颈是每个 chunk 的 <span class="mono">S0 → delta → S_end</span> 链。11-18 的本地 solve 删掉了两个 kernel，12-03 的 64-token chunk 把串行迭代减半，b0d871f 用“死 tile 复用”去掉一次 barrier——这些都是直接砍串行段。</p>
+          <p class="small muted" style="margin-bottom:0"><strong>判断标准：</strong>如果改动只让某个本已并行的 kernel 快 3%，但增加了串行 barrier，它通常不划算。</p>
+        </div>
+        <div class="card">
+          <div class="formula">串行链（每个 chunk）
+solve → delta → Q·S0 + A·delta
+      ↘ Kᵀ·delta → 下一 S0</div>
+          <p class="small muted" style="margin-bottom:0">把 QKᵀ/coefficient 这类不依赖 S0 的项移到垂直 grid，是 11-26 和 12-03 的共同动作；把 delta 的写回塞进死 tile，是同一思路的极致。</p>
+        </div>
+      </div>
+
+      <h3>机制二：精度分层，让“只读”和“会反馈”的部分用不同格式</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>数据</th><th>fast 路径</th><th>precise 路径</th><th>为什么</th></tr></thead>
+          <tbody>
+            <tr><td>prepared Q/K/V</td><td>BF16 packed rows</td><td>FP32 行 + scalars</td><td>四个读者少读一半字节；packed 只用于只读/前向</td></tr>
+            <tr><td>beta / log-decay</td><td>FP32，单独 scalars</td><td>FP32</td><td>它们整段缩放 delta，会直接进入状态</td></tr>
+            <tr><td>L / A tile</td><td>BF16</td><td>FP32（TF32x3 计算）</td><td>只读，不反馈；BF16 足够</td></tr>
+            <tr><td>三角逆 / 系数 tile</td><td>对角块 FP32 标量前代，输出 BF16 tile</td><td>FP32 FMA</td><td>逆本身对误差敏感，但消费端可以降精度</td></tr>
+            <tr><td>状态</td><td>FP32 累加与保存；BF16 mirror 只读</td><td>FP32 / TF32x3</td><td>状态会跨 chunk 传播，不能只留 BF16</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">fast 的误差量级：状态约 8.4e−5 ~ 1.24e−4，输出约 1 个 BF16 ulp；这是算子随机样本的容限内结果，不代表完整模型 BF16 生成的 token 分歧已经解决。</p>
+
+      <h3>机制三：把 global 往返改成共享内存/寄存器里的生命周期复用</h3>
+      <div class="grid-3">
+        <div class="card">
+          <h4>chunk_history</h4>
+          <p class="small muted" style="margin-bottom:0">64×64 tile 转置，读写两侧都按扇区合并；之后 packed 路径干脆直接读 mixed，省掉 12.6 MB 写 + 12.6 MB 读。</p>
+        </div>
+        <div class="card">
+          <h4>BF16 state mirror</h4>
+          <p class="small muted" style="margin-bottom:0">整个 128 行 FP32 状态每 chunk 转一份 BF16 mirror，避免两个 64 行 state 乘积各自 staging 并各自 barrier。</p>
+        </div>
+        <div class="card">
+          <h4>死 coefficient tile</h4>
+          <p class="small muted" style="margin-bottom:0">solve 后不再使用的一列直接当 delta 的 scratch，省掉新 buffer、清零和一次 barrier；4096 上 −17.5 µs。</p>
+        </div>
+      </div>
+
+      <h3>机制四：用 prefetch 填依赖链的空洞</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:1020–1028</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="1020">
+          <li>  // The row scalars and the inverse tile are the last dependent loads a chunk</li>
+          <li>  // cannot start without: both feed shared stores that the first barrier waits</li>
+          <li>  // on, so their latency used to sit in front of every chunk. Fetching them one</li>
+          <li>  // chunk ahead folds it into the previous chunk's arithmetic, the same way K</li>
+          <li>  // and Q are fetched.</li>
+          <li>  float srow_p[6], s_end_p = 0.0f;</li>
+          <li>  constexpr int LP = Fast ? CBV * CBV / 8 / 256 : 1;</li>
+          <li>  static_assert(!Fast || (CBV * CBV / 8) % 256 == 0);</li>
+          <li>  uint4 lpre[LP], apre[LP];</li>
+        </ol>
+      </div>
+      <p class="small muted">这段注释是整条优化线的缩影：<strong>不是所有等待都能被计算填满，但“每个 chunk 开头都要等”的等待，应该尽量折进上一个 chunk 的尾部。</strong>K/Q 行、第一个 V 的 float4、row scalar、inverse/coefficient tile，都是同一手法。</p>
+
+      <h3>机制五：选择正确的 occupancy，而不是最大 occupancy</h3>
+      <p>11-18 的双流版本被 127 regs × 2 CTA 的寄存器上限卡住；11-25 之后确认这个 launch 只需要 1 CTA/SM，于是把上限放开到 160、再到 176，让串行 body 不再重物化。<strong>占用率是手段，不是目标。</strong>当一个 CTA 的依赖链是瓶颈时，多驻留一个 CTA 反而会让每个 CTA 拿到更少寄存器、更多 spill。</p>
+
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:926–949</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="926">
+          <li>template &lt;int DK, int DV, int CV, bool Fast&gt;</li>
+          <li>__global__ void __maxnreg__(176) chunk_fused_bf16(</li>
+          <li>    const PreparedT&lt;Fast&gt; *prepared, const float *scalars,</li>
+          <li>    const float *initial, const ChunkScalar&lt;Fast&gt; *w,</li>
+          <li>    const ChunkScalar&lt;Fast&gt; *u,</li>
+          <li>    float *final_state, float *checkpoint_state,</li>
+          <li>    const ChunkTile&lt;Fast, Fast&gt; *attn,</li>
+          <li>    const ChunkTile&lt;Fast, Fast&gt; *attention, const float *chunk_scale,</li>
+          <li>    __nv_bfloat16 *output, int tokens, int heads,</li>
+          <li>    int key_heads, int checkpoint) {</li>
+          <li>  constexpr int CBV = Fast ? CFB : CB;</li>
+          <li>  constexpr int KS = DK + 8, SS = CV + 8;</li>
+          <li>  constexpr int LS = CBV + 4;</li>
+          <li>  // CT column tiles of 16 cover the V slice; TP tiles cover one whole product.</li>
+          <li>  // The narrowed attention tile is always CBV wide, so it needs its own stride</li>
+          <li>  // once the slice is narrower than a chunk.</li>
+          <li>  constexpr int CT = CV / 16, TP = (CBV / 16) * CT, ATS = CBV + 8;</li>
+          <li>  // Q*S0 and A*delta must land on the same warp. With four tiles or fewer they</li>
+          <li>  // take the upper half of the block and K*S0 takes the lower half; a wider</li>
+          <li>  // slice needs all eight warps for each product in turn.</li>
+          <li>  constexpr int QB = TP &lt;= 4 ? 4 : 0;</li>
+          <li>  static_assert(CV == 16 || CV == 32);</li>
+          <li>  static_assert(Fast || CV == 32, "the precise schedule assumes two V tiles");</li>
+          <li>  static_assert(!Fast || CV == 16, "the 64-token chunk only fits a 16-wide slice");</li>
+        </ol>
+      </div>
+      <p class="small muted">三行 <span class="mono">static_assert</span> 解释了 64-token chunk 的耦合：<span class="mono">CBV=64</span> 时，状态乘积是 4 个 16 列 tile；V slice 必须同时降到 16，否则这个乘积放不下。也就是说，12-03 的收益不是改一个常量，而是同时改 chunk 宽度、slice 宽度、warp 分工和 tile stride。</p>
+    </section>
+
+    <!-- 08 -->
+    <section id="failures">
+      <h2><span class="num">08</span>失败与回退：没有被写进最终路径的实验</h2>
+      <p class="sub">优化史如果只列成功项，会让人误以为“想到就能快”。这些实验同样重要：它们定义了当前设计的边界。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>实验</th><th>结果</th><th>为什么回退</th><th>留下的结论</th></tr></thead>
+          <tbody>
+            <tr><td>每 CTA 8 个 token</td><td class="num">800.8 vs 792.6 µs</td><td>几乎无收益</td><td>chunk 太小，固定开销吃掉并行度</td></tr>
+            <tr><td>interactions 用 launch_bounds(128, 6)</td><td class="num">403 → 806 µs</td><td>严重 spill</td><td>不要用 occupancy 目标硬压寄存器</td></tr>
+            <tr><td>S0 double buffer</td><td class="num">1212.4 vs 1190.3 µs</td><td>没有收益</td><td>S0 的复用已经足够，double buffer 只增加 smem 压力</td></tr>
+            <tr><td>L 用 float4 读</td><td class="num">336 → 332.5 µs</td><td>约 1%，寄存器不降</td><td>向量化不是所有地方都有效；要看实际事务数</td></tr>
+            <tr><td>interactions + solve 融合</td><td class="num">781 vs 798 µs</td><td>occupancy 只剩 25%，收益抵消</td><td>融合的收益必须大于驻留损失</td></tr>
+            <tr><td>CV=64 宽 V + cp.async</td><td class="num">1380.5 vs 1233.9 µs（+12%）</td><td>cp.async 本身值约 101 µs，但丢了 CTA 驻留</td><td>宽 V 让 tile 太大，异步拷贝救不回来</td></tr>
+            <tr><td>16 片流水</td><td class="num">1644 vs 1517–1520 µs</td><td>prologue 和边界状态成本超过重叠收益</td><td>片数不是越多越好；4 片是甜点</td></tr>
+            <tr><td>整块 S0 放静态 shared</td><td class="num">51,588 B</td><td>超过 48 KB 静态上限，launch 失败</td><td>需要 mirror/分块，不能整块硬塞</td></tr>
+            <tr><td>U prefetch</td><td class="num">噪声</td><td>没有稳定收益</td><td>不是所有依赖都能提前；U 的窗口太晚</td></tr>
+            <tr><td>precise 路径直读 mixed</td><td class="num">—</td><td>prefix-cache 仍需要 history 窗口</td><td>只有 packed fast 路径能绕开 history 契约</td></tr>
+            <tr><td>输出拆成单独 kernel</td><td class="num">+7% @2048，+23% @4096</td><td>多一次 global 往返和 launch</td><td>融合状态/输出是对的，拆开更慢</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="note">
+        <span class="label">没有做的清理</span>
+        早期规划过 <strong>#18 删除 gdn_chunk.cu 的 Fast 模板轴/精确分支</strong>、<strong>#19 收敛 gdn.py 的 fast 开关</strong>，以及放宽 55 条测试断言到原生精度。这些是代码清理，不是性能优化；本页不把它们算进收益，也没有在本次任务中执行。
+      </div>
+    </section>
+
+    <!-- 09 -->
+    <section id="repro">
+      <h2><span class="num">09</span>复现与口径：怎么自己验证</h2>
+      <p class="sub">下面命令来自仓库文档，适用于 Linux CUDA 环境。3050 的 Windows 适配器只替换测试加载接口，编译的仍是同一份生产 kernel；它不代表整个框架支持 Windows。</p>
+
+      <h3>正确性测试</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">shell · CPU/GPU 测试</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="1">
+          <li>PYTHONPATH=python pytest -o addopts='' tests/kernel/test_gdn.py tests/kernel/test_gdn_chunk.py -q</li>
+        </ol>
+      </div>
+      <p class="small muted">历史记录：初版本地 CPU core 测试 64 passed（其中 15 项用独立 FP64 公式验证 chunk 代数与中间状态）；3050 GPU 85 passed（含 33 项递推）。后续 fast 路径的测试数量和覆盖范围继续增加，具体以当前仓库为准。</p>
+
+      <h3>算子 benchmark</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">shell · validate_gdn_chunk.py</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="1">
+          <li>PYTHONPATH=python python tests/validation/validate_gdn_chunk.py \</li>
+          <li>  --tokens 32 128 256 512 1024 2048 --iterations 20 --repeats 7 \</li>
+          <li>  --graph --output benchmark.json</li>
+        </ol>
+      </div>
+      <p class="small muted">动态调用包括 Python/native 调用、history 构造、workspace 分配、所有 GDN kernel、gated norm 和 final state 压缩；不含 QKV/Z/A/B 和 output projection。graph 模式每次 replay 含 4 次 forward，用 CUDA event 计时再除以调用数；这是算子实验，不是模型级 graph 集成。</p>
+
+      <h3>环境开关</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>变量</th><th>作用</th><th>注意</th></tr></thead>
+          <tbody>
+            <tr><td><span class="mono">MINISGL_GDN_BACKEND=cuda</span></td><td>选择原生 CUDA 路径</td><td>默认仍是 torch；不建议直接当默认配置</td></tr>
+            <tr><td><span class="mono">MINISGL_GDN_BACKEND=cuda_recurrent</span></td><td>强制融合递推</td><td>用于消融，不测 chunk</td></tr>
+            <tr><td><span class="mono">MINISGL_GDN_CHUNK_FAST=1</span></td><td>启用 packed BF16 / 64-token fast 路径</td><td>对齐 FLA x1 精度档，不是逐位 FP32</td></tr>
+            <tr><td><span class="mono">MINISGL_GDN_CHUNK_MIN_TOKENS</span></td><td>普通 prefill 选择 chunk 的最小本次 extend 长度</td><td>默认 512；不是完整 prompt 长度</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>源码入口</h3>
+      <p class="small muted" style="margin-bottom:6px">以下路径相对于 mini-sglang 仓库根目录。</p>
+      <ul class="small">
+        <li><span class="mono">python/minisgl/kernel/csrc/jit/gdn_chunk.cu</span>：chunk_history、prepare、coeff/attn、fused、pipeline、dispatch。</li>
+        <li><span class="mono">python/minisgl/kernel/gdn.py</span>：形状检查、workspace、fast/packed/宽度选择、launch。</li>
+        <li><span class="mono">python/minisgl/models/qwen3_5.py:305</span>：模型侧选择 chunk 还是 recurrent。</li>
+        <li><span class="mono">docs/gdn-cuda-kernel.md</span>：精度表、支持形状、状态缓存与 MTP 回退。</li>
+        <li><span class="mono">docs/validation/gdn-prefill-3050-2026-11-16.md</span>：3050 分阶段、消融与 FLA 对照的原始记录。</li>
+        <li><span class="mono">docs/validation/gdn-chunk-3050-2026-10-09.md</span>：初版 chunk 与融合递推的对照。</li>
+      </ul>
+
+      <div class="danger">
+        <span class="label">不要过度外推</span>
+        以上是算子级结果。没有加载完整 Qwen3.5 权重，没有测请求 TTFT、生成吞吐或 MTP 端到端加速；4090/多 GPU 的模型级表现仍未验证。此前 BF16 完整生成中观察到的 token 分歧仍是未解决问题，不能因为算子误差在容限内就宣称已修复。
+      </div>
+    </section>
+
+    <!-- 10 -->
+    <section id="exercises">
+      <h2><span class="num">10</span>自测：能不能把这条因果链讲清楚</h2>
+      <p class="sub">答案都藏在正文里。先自己回答，再展开。</p>
+
+      <div class="exercise">
+        <div class="q">
+          <div class="qh"><span class="n">Q1</span><span>为什么 64-token chunk 必须把 V slice 同时降到 16？如果不降，会发生什么？</span></div>
+          <div class="hint">提示：看 <span class="mono">TP = (CBV / 16) * CT</span> 和 176 regs。</div>
+          <details><summary>展开答案</summary><div class="details-body"><p>64-token chunk 的 state 乘积是 4 个 16 列 tile 宽（TP=4）。如果 V slice 仍是 32，CT=2，TP=8，一个 CTA 需要同时容纳更宽的状态/输出 tile，寄存器和 shared memory 都放不下；代码用 <span class="mono">static_assert(!Fast || CV == 16)</span> 把这种组合直接禁掉。CV=16 让每个 CTA 只负责 16 列 V，8 个 CTA 覆盖 128 列，每个 CTA 的 8 个 warp 正好分摊 4 个 tile 的 Q·S0 / A·delta 与 K·S0。</p></div></details>
+        </div>
+
+        <div class="q">
+          <div class="qh"><span class="n">Q2</span><span>coefficient tile 可以所有 chunk 并行算，delta 为什么不行？</span></div>
+          <div class="hint">提示：看公式里谁依赖 S0。</div>
+          <details><summary>展开答案</summary><div class="details-body"><p>coefficient tile 只依赖本 chunk 的 L（由 K、beta、decay 得到），不依赖 S0，所以可以放进垂直 grid、每个 chunk 一个 CTA 并行推导。delta = U − W·S0 依赖前一个 chunk 的 S_end，必须按 chunk 顺序传递；可以并行的是 delta 之后的输出项和状态项，而不是 delta 本身。</p></div></details>
+        </div>
+
+        <div class="q">
+          <div class="qh"><span class="n">Q3</span><span>为什么 3050 的 54.2%、72.6%、80.7% 不能连成一条提升曲线？</span></div>
+          <div class="hint">提示：FLA 基线、stage/graph 口径、min/p50。</div>
+          <details><summary>展开答案</summary><div class="details-body"><p>三个百分比来自不同轮次：FLA 自己的均值会漂移，有时用 stage total、有时用 graph e2e、有时用 min-vs-min；分母是否包含 FLA 的 prep 也不同。80.7% 是 2048 p50 1521 对 FLA 1228，而 72.6% 是另一轮 1912 对另一个 FLA 基线。把它们相减会得到虚假的“提升 26.5 个百分点”。正确做法是固定同一轮、同一口径、同一统计量再比较。</p></div></details>
+        </div>
+
+        <div class="q">
+          <div class="qh"><span class="n">Q4</span><span>删掉 BF16 state mirror 会回来哪些成本？</span></div>
+          <div class="hint">提示：两个 64 行 state 乘积、staging、barrier。</div>
+          <details><summary>展开答案</summary><div class="details-body"><p>两个 state 乘积（W·S0 和 Q·S0）会各自把 64 行状态从 FP32 staging 成 MMA 操作数，各自经历一次 shared store + barrier；WS 消耗过的 W 列还要被 Q 覆盖。BF16 mirror 每个 chunk 只发布一次，两个乘积共享它，减少了 shared 带宽和同步次数。状态本身仍是 FP32 保存，mirror 只是只读副本，所以这不是用 BF16 状态换性能。</p></div></details>
+        </div>
+
+        <div class="q">
+          <div class="qh"><span class="n">Q5</span><span>如果只允许你保留三项优化，你会选哪三项？为什么？</span></div>
+          <div class="hint">没有标准答案；用“串行段、字节数、等待”三个维度论证。</div>
+          <details><summary>展开参考</summary><div class="details-body"><p>一个合理的选择是：① 本地 solve / 融合状态与输出（砍掉 kernel round-trip 和中间显存）；② packed BF16 + Q/K key-head 去重（直接减少四个读者的字节数和 prepare 工作量）；③ prefetch + BF16 state mirror（把每个 chunk 开头的等待折进上一个 chunk）。64-token chunk 也很强，但它依赖 CV=16 和整套 tile 重排，属于“系统性改动”，不是单点优化。关键是用数据证明你选的三项分别打到了串行段、带宽和延迟，而不是只因为它们听起来高级。</p></div></details>
+        </div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<footer>
+  <div class="wrap cols">
+    <div>
+      <h4>关于这份页面</h4>
+      <p>基于 mini-sglang 的 GDN 提交历史与验证文档整理，代码基线 b0d871f，仓库 HEAD d44c36e。页面只读研究，没有修改 mini-sglang 源码；所有性能数字都来自提交信息、<span class="mono">docs/validation/</span> 记录或用户确认的最终值。</p>
+      <p class="small">测量口径：RTX 3050 Laptop 4GB（Windows 原生）与 RTX 4090（Linux，CUDA graph 算子实验）。不同设备的数字不可直接比较；“×FLA”表示耗时倍率，越低越好。</p>
+    </div>
+    <div>
+      <h4>关键提交</h4>
+      <ul class="mono small">
+        <li>756d949 · 32-token chunk 初版</li>
+        <li>cf7f008 · 转置/BF16/融合</li>
+        <li>8975080 · 本地 solve</li>
+        <li>18ed4b3 · Q/K key-head 去重</li>
+        <li>8d04a1f · 因果窗口修正</li>
+        <li>2c6dfc2 · ldmatrix</li>
+        <li>a80a1c9 · 64-token chunk</li>
+        <li>b0d871f · delta 死 tile 复用</li>
+      </ul>
+    </div>
+  </div>
+</footer>
+
+<a class="top-link" href="#top" id="topLink" aria-label="回到顶部">↑</a>
+
+<script>
+(function () {
+  "use strict";
+
+  var root = document.documentElement;
+  var themeBtn = document.getElementById("themeBtn");
+  var stored = null;
+  try { stored = localStorage.getItem("gdn-theme"); } catch (e) {}
+  if (stored === "light" || stored === "dark") root.setAttribute("data-theme", stored);
+
+  function syncThemeLabel() {
+    themeBtn.textContent = root.getAttribute("data-theme") === "light" ? "切换深色" : "切换浅色";
+  }
+  syncThemeLabel();
+  themeBtn.addEventListener("click", function () {
+    var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("gdn-theme", next); } catch (e) {}
+    syncThemeLabel();
+  });
+
+  var explainBtn = document.getElementById("explainBtn");
+  explainBtn.addEventListener("click", function () {
+    var hidden = document.body.classList.toggle("hide-why");
+    explainBtn.textContent = hidden ? "显示机制讲解" : "隐藏机制讲解";
+  });
+
+  var progress = document.getElementById("progress");
+  var topLink = document.getElementById("topLink");
+  var ticking = false;
+  function onScroll() {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () {
+      var h = document.documentElement;
+      var max = h.scrollHeight - h.clientHeight;
+      var pct = max > 0 ? (h.scrollTop / max) * 100 : 0;
+      progress.style.width = pct.toFixed(2) + "%";
+      topLink.classList.toggle("show", h.scrollTop > 700);
+      ticking = false;
+    });
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  onScroll();
+
+  var tocLinks = Array.prototype.slice.call(document.querySelectorAll("#toc a"));
+  var sections = tocLinks.map(function (a) {
+    return document.querySelector(a.getAttribute("href"));
+  }).filter(Boolean);
+
+  if ("IntersectionObserver" in window) {
+    var byId = {};
+    tocLinks.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        tocLinks.forEach(function (a) { a.classList.remove("active"); });
+        var link = byId[entry.target.id];
+        if (link) link.classList.add("active");
+      });
+    }, { rootMargin: "-18% 0px -68% 0px", threshold: 0 });
+    sections.forEach(function (s) { observer.observe(s); });
+  }
+
+  var items = Array.prototype.slice.call(document.querySelectorAll(".t-item"));
+  var filters = Array.prototype.slice.call(document.querySelectorAll(".filter"));
+  var counts = {
+    all: items.length,
+    "3050": document.querySelectorAll('.t-item[data-track~="3050"]').length,
+    "4090": document.querySelectorAll('.t-item[data-track~="4090"]').length,
+    fix: document.querySelectorAll('.t-item[data-track~="fix"]').length,
+    early: document.querySelectorAll('.t-item[data-track~="early"]').length
+  };
+  var countEls = { all: "cntAll", "3050": "cnt3050", "4090": "cnt4090", fix: "cntFix", early: "cntEarly" };
+  Object.keys(countEls).forEach(function (k) {
+    var el = document.getElementById(countEls[k]);
+    if (el) el.textContent = "(" + counts[k] + ")";
+  });
+
+  filters.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var f = btn.getAttribute("data-filter");
+      filters.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      items.forEach(function (item) {
+        var tracks = (item.getAttribute("data-track") || "").split(/\s+/);
+        item.classList.toggle("hide", f !== "all" && tracks.indexOf(f) === -1);
+      });
+    });
+  });
+
+  Array.prototype.slice.call(document.querySelectorAll(".copy")).forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var card = btn.closest(".code-card");
+      var lines = card ? Array.prototype.slice.call(card.querySelectorAll(".code-lines li")) : [];
+      var text = lines.map(function (li) { return li.innerText.replace(/\s+$/, ""); }).join("\n");
+      function done(ok) {
+        btn.textContent = ok ? "已复制" : "复制失败";
+        btn.classList.toggle("ok", ok);
+        setTimeout(function () { btn.textContent = "复制"; btn.classList.remove("ok"); }, 1400);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); }, function () { fallback(); });
+      } else {
+        fallback();
+      }
+      function fallback() {
+        try {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+          done(ok);
+        } catch (e) {
+          done(false);
+        }
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>
