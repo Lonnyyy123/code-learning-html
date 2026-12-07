@@ -177,6 +177,7 @@
   .formula .hl{color:#fbbf24}
   .formula .tl{color:#2dd4bf}
   .math-inline{font-family:var(--mono);font-size:.9em;background:var(--panel-2);border:1px solid var(--line);border-radius:6px;padding:1px 5px;white-space:nowrap}
+  .math-inline.long{white-space:normal;overflow-wrap:anywhere}
 
   /* tables */
   .table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
@@ -360,13 +361,14 @@
       <a href="#conclusion">01 · 先看结论</a>
       <a href="#prereq">02 · 前置知识</a>
       <a href="#path">03 · fast 路径全景</a>
-      <a href="#math">04 · 块内三角系统</a>
-      <a href="#timeline">05 · 4090 优化年表</a>
-      <a href="#numbers">06 · 每一轮换了多少</a>
-      <a href="#mechanisms">07 · 五个关键机制</a>
-      <a href="#boundaries">08 · 边界与误区</a>
-      <a href="#repro">09 · 复现与口径</a>
-      <a href="#exercises">10 · 自测</a>
+      <a href="#walkthrough">04 · 主干代码精讲</a>
+      <a href="#math">05 · 块内三角系统</a>
+      <a href="#timeline">06 · 4090 优化年表</a>
+      <a href="#numbers">07 · 每一轮换了多少</a>
+      <a href="#mechanisms">08 · 五个关键机制</a>
+      <a href="#boundaries">09 · 边界与误区</a>
+      <a href="#repro">10 · 复现与口径</a>
+      <a href="#exercises">11 · 自测</a>
     </nav>
     <div class="toc-note">
       <strong>读数字的三条规则</strong><br>
@@ -585,11 +587,576 @@ o_t = q_tᵀ · S_t</div>
         </table>
       </div>
       <p class="table-note">checkpoint 路径例外：它需要保留两块 delta plane，并使用 BF16 high/low 三乘积；普通 fast 路径只保留一块，使用单次 BF16 乘积。</p>
+      <p class="small"><a href="#walkthrough">继续：按真实调用顺序精讲主干代码 →</a></p>
     </section>
 
     <!-- 04 -->
+    <section id="walkthrough">
+      <h2><span class="num">04</span>主干代码精讲：从 gdn.py 到 fused kernel</h2>
+      <p class="sub">
+        这一节不按 commit 讲，而是按一次 fast prefill 的真实执行顺序，把主干代码逐段拆开。
+        读完应该能回答：每个 kernel 为什么存在、数据放在哪、哪一行是串行链、哪一步只是给下一步铺路。
+      </p>
+
+      <div class="formula">qwen3_5.py:297   use_chunk?
+  └─ gdn.py:170     chunk_gdn_cuda
+       ├─ prepare_gdn_split      gdn.cu:314
+       ├─ chunk_scale_rows       gdn_chunk.cu:690
+       ├─ chunk_coeff_bf16       gdn_chunk.cu:796
+       ├─ chunk_attn_bf16        gdn_chunk.cu:730
+       ├─ chunk_fused_bf16       gdn_chunk.cu:927
+       └─ gated_norm_prefill     gdn.cu:549</div>
+
+      <div class="note">
+        <span class="label">主线口径</span>
+        这一节只讨论 <span class="mono">DK=DV=128、BF16、fast=True</span>。这是 4090 上实际测到 167.4 µs 的路径；
+        其他合法形状会走 <span class="mono">prepare_gdn_prefill + chunk_history</span> 的通用准备，不在主线上展开。
+      </div>
+
+      <h3>4.1 模型侧只决定 chunk，不决定 fast</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/models/qwen3_5.py:297–305</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="297">
+          <li>            use_chunk = (</li>
+          <li>                ENV.GDN_BACKEND.value in ("cuda", "replayssm")</li>
+          <li>                and ctx.batch.is_prefill</li>
+          <li>                and not capture_spec</li>
+          <li>                and mixed_qkv.shape[0] &gt;= ENV.GDN_CHUNK_MIN_TOKENS.value</li>
+          <li>                and supports_gdn_chunk(self.head_k_dim, self.head_v_dim, self.conv_kernel_size)</li>
+          <li>                and torch.cuda.get_device_capability(mixed_qkv.device)[0] &gt;= 8</li>
+          <li>            )</li>
+          <li>            kernel = chunk_gdn_cuda if use_chunk else recurrent_gdn_cuda</li>
+        </ol>
+      </div>
+      <p>
+        这里是 <strong>chunk 与 recurrent 的分流</strong>：要求 CUDA 后端、prefill、非 MTP verify、
+        本次 extend 长度达到阈值、形状受支持、计算能力 ≥ 8.0。它没有检查 <span class="mono">fast</span>，
+        所以“进入 chunk”不等于“进入本页的 packed fast”。
+      </p>
+
+      <h3>4.2 Python wrapper：fast、packed 与 64-token chunk</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/gdn.py:235–245</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="235">
+          <li>    if fast is None:</li>
+          <li>        fast = os.getenv("MINISGL_GDN_CHUNK_FAST", "0") == "1"</li>
+          <li>    tokens, heads = a.shape</li>
+          <li>    bf16 = mixed_qkv.dtype == torch.bfloat16</li>
+          <li>    # BF16 fast moves Q/K/V through packed rows; the four readers then touch</li>
+          <li>    # half the bytes. beta and log-decay stay FP32 beside them.</li>
+          <li>    packed = bf16 and fast</li>
+          <li>    # The packed schedule uses 64-token chunks, which halves its serial</li>
+          <li>    # iteration count; every other path keeps the 32-token tiles.</li>
+          <li>    cb = 64 if packed else 32</li>
+          <li>    chunks = (tokens + cb - 1) // cb</li>
+        </ol>
+      </div>
+      <p>
+        三个布尔值决定后面所有布局：
+        <span class="math-inline">fast</span> 默认关闭；
+        <span class="math-inline">bf16</span> 看输入 dtype；
+        <span class="math-inline">packed = bf16 and fast</span> 才把 Q/K/V 打成 BF16 行。
+        <span class="math-inline">cb=64</span> 只对 packed 生效，它把串行 chunk 数减半，但也强制 V slice 缩到 16。
+      </p>
+
+      <p>随后分配的工作区里，真正需要区分“已分配”和“已使用”：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>缓冲</th><th>packed fast 下的形态</th><th>作用</th><th>注意</th></tr></thead>
+          <tbody>
+            <tr><td><span class="mono">prepared</span></td><td>BF16，Q/K/V packed 行</td><td>四个 reader 共享的只读输入</td><td>beta/log-decay 不在里面</td></tr>
+            <tr><td><span class="mono">scalars</span></td><td>FP32 (tokens, heads, 2)</td><td>beta + log-decay</td><td>会整段缩放 delta，保持 FP32</td></tr>
+            <tr><td><span class="mono">lower</span></td><td>BF16 (chunks, heads, 64, 64)</td><td>存 (I+L)⁻¹</td><td>所有 chunk 并行准备</td></tr>
+            <tr><td><span class="mono">attention</span></td><td>BF16 (chunks, heads, 64, 64)</td><td>存 A tile</td><td>列方向已带 exp(−G)</td></tr>
+            <tr><td><span class="mono">w / u</span></td><td>FP32 分配</td><td>非 packed 路径使用</td><td>fast fused 不读</td></tr>
+            <tr><td><span class="mono">delta</span></td><td>0 行</td><td>fast 的 delta 留在寄存器/共享内存</td><td>不导出中间边界</td></tr>
+            <tr><td><span class="mono">boundaries</span></td><td>1 行</td><td>最终 FP32 状态</td><td>fast 只需要 S_end</td></tr>
+            <tr><td><span class="mono">chunk_scale</span></td><td>FP32 (chunks, heads, 6, 64)</td><td>六个 decay/beta 标量</td><td>四个 V-slice CTA 共享</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="table-note">对应分配代码在 <span class="mono">gdn.py:255–279</span>。其中 <span class="mono">w/u</span> 仍分配，但 packed fast 的 fused kernel 不读；这是后面分析内存时容易误判的地方。</p>
+
+      <h3>4.3 prepare_gdn_split：卷积、归一化、门控标量</h3>
+      <p>
+        grid 是 <span class="math-inline">((tokens+15)/16, heads, 3)</span>，第三维 <span class="math-inline">g=0/1/2</span> 分别处理 Q、K、V。
+        每个 CTA 的每个线程负责一个 channel，一次算 16 个 token。packed 的 Q/K 按 key head 存，V 按 value head 存，所以多余的 value-head CTA 会直接返回。
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn.cu:323–342</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="323">
+          <li>  const int g = blockIdx.z, r = threadIdx.x;</li>
+          <li>  // Mixed feeds a layout keyed by key head for Q and K, so the CTAs of the</li>
+          <li>  // remaining value heads would write bit-identical rows.</li>
+          <li>  if constexpr (Mixed)</li>
+          <li>    if (g != 2 &amp;&amp; blockIdx.y &gt;= key_heads)</li>
+          <li>      return;</li>
+          <li>  const int h = blockIdx.y;</li>
+          <li>  const int kh = Mixed &amp;&amp; g != 2 ? h : h / (heads / key_heads);</li>
+          <li>  const int base = blockIdx.x * CT, last_col = tokens + W - 1;</li>
+          <li>  const int ch0 = g == 0 ? kh * DK</li>
+          <li>      : g == 1 ? (key_heads + kh) * DK</li>
+          <li>               : 2 * key_heads * DK + h * DV;</li>
+          <li>  const int channel = ch0 + r;</li>
+          <li>  // Mixed feeds the packed fused kernel, which stages Q and K once per key</li>
+          <li>  // head; everything else keeps a full per-head row for its separate launches.</li>
+          <li>  const int prow = Mixed ? 2 * key_heads * DK + heads * DV : heads * D;</li>
+          <li>  const int row_off = Mixed ? (g == 0 ? kh * 2 * DK</li>
+          <li>      : g == 1 ? kh * 2 * DK + DK</li>
+          <li>               : 2 * key_heads * DK + h * DV)</li>
+          <li>                            : h * D + g * DK;</li>
+        </ol>
+      </div>
+      <p>
+        <span class="mono">Mixed</span> 是 packed 直读路径：Q 和 K 只写一份，位置分别是
+        <span class="math-inline">kh*2*DK</span> 与 <span class="math-inline">kh*2*DK+DK</span>；
+        V 写在 <span class="math-inline">2*key_heads*DK + h*DV</span>。因此同一个 key head 的多个 value head 共享 Q/K 行。
+      </p>
+
+      <p>卷积窗口按“以当前 token 结尾”取 4 个 tap：</p>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn.cu:364–374</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="364">
+          <li>      for (int j = 0; j &lt; TAPS; ++j) {</li>
+          <li>        const int col = base + j, token = col - (W - 1);</li>
+          <li>        if (col &lt; W - 1)</li>
+          <li>          raw.tap[j] = past</li>
+          <li>              ? past[(size_t)col * stride + ch0 + r]</li>
+          <li>              : transposed[(size_t)(ch0 + r) * transposed_stride + col];</li>
+          <li>        else</li>
+          <li>          raw.tap[j] = token &lt; tokens</li>
+          <li>              ? history[(size_t)token * stride + ch0 + r]</li>
+          <li>              : static_cast&lt;T&gt;(0);</li>
+          <li>      }</li>
+        </ol>
+      </div>
+      <p class="table-note">
+        形参名是 <span class="mono">history</span>，但 packed 调用把 token-major 的 <span class="mono">mixed</span> 直接传进来；
+        只有最前面的 <span class="mono">W−1</span> 列回退到 <span class="mono">conv_state</span>（或 pipeline 的 <span class="mono">past</span>）。
+        这就是 packed 单次 launch 能跳过完整转置的原因。
+      </p>
+
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn.cu:388–402</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="388">
+          <li>    const auto *wp = reinterpret_cast&lt;const __nv_bfloat162 *&gt;(weight + channel * W);</li>
+          <li>    const float2 w0 = __bfloat1622float2(wp[0]);</li>
+          <li>    const float2 w1 = __bfloat1622float2(wp[1]);</li>
+          <li>#pragma unroll</li>
+          <li>    for (int t = 0; t &lt; CT; ++t)</li>
+          <li>      if (base + t &lt; tokens) {</li>
+          <li>        float v = __fmaf_rn(static_cast&lt;float&gt;(raw.tap[t]), w0.x, 0.0f);</li>
+          <li>        v = __fmaf_rn(static_cast&lt;float&gt;(raw.tap[t + 1]), w0.y, v);</li>
+          <li>        v = __fmaf_rn(static_cast&lt;float&gt;(raw.tap[t + 2]), w1.x, v);</li>
+          <li>        v = __fmaf_rn(static_cast&lt;float&gt;(raw.tap[t + 3]), w1.y, v);</li>
+          <li>        v = static_cast&lt;float&gt;(static_cast&lt;T&gt;(v));</li>
+          <li>        v = static_cast&lt;float&gt;(static_cast&lt;T&gt;(</li>
+          <li>            v * (0.5f * (1.0f + fast_tanh(0.5f * v)))));</li>
+          <li>        value[t] = v;</li>
+          <li>      }</li>
+        </ol>
+      </div>
+      <p>
+        权重在 token 循环外只读一次，避免编译器把同一个 8 字节权重在循环里重复加载。
+        卷积先按输入 dtype 舍入一次，再做 SiLU，最后写回 BF16。Q/K 的 CTA 随后做 L2 归一化：
+        Q 额外乘 <span class="math-inline">1/√DK</span>，把 attention 的缩放提前折进去；V 的 CTA 不做归一化，直接写 prepared。
+      </p>
+
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn.cu:406–423</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="406">
+          <li>  if (g == 2) {</li>
+          <li>    if (r &lt; CT &amp;&amp; base + r &lt; tokens) {</li>
+          <li>      const int t = base + r;</li>
+          <li>      const float av = static_cast&lt;float&gt;(a[t * heads + h]) + static_cast&lt;float&gt;(dt[h]);</li>
+          <li>      const float softplus = av &gt; 20.0f ? av : log1pf(expf(av));</li>
+          <li>      const float beta = 1.0f / (1.0f + expf(-static_cast&lt;float&gt;(b[t * heads + h])));</li>
+          <li>      const float log_decay = -expf(alog[h]) * softplus;</li>
+          <li>      scalars[(t * heads + h) * 2] = beta;</li>
+          <li>      scalars[(t * heads + h) * 2 + 1] = LogDecay ? log_decay : expf(log_decay);</li>
+          <li>    }</li>
+          <li>#pragma unroll</li>
+          <li>    for (int t = 0; t &lt; CT; ++t) {</li>
+          <li>      const int token = base + t;</li>
+          <li>      if (token &lt; tokens)</li>
+          <li>        prepared[token * prow + row_off + r] =</li>
+          <li>            static_cast&lt;__nv_bfloat16&gt;(value[t]);</li>
+          <li>    }</li>
+          <li>    return;</li>
+          <li>  }</li>
+        </ol>
+      </div>
+      <p>
+        V 的 CTA 不参与归约，所以它顺便发布门控标量，并且提前返回、不碰 barrier：
+        <span class="math-inline">beta = sigmoid(b)</span>，
+        <span class="math-inline long">log_decay = −exp(A_log) · softplus(a + dt_bias)</span>。
+        这两个值留在 FP32，不塞进 BF16 prepared 行。
+      </p>
+
+      <h3>4.4 chunk_scale_rows：把逐 token 衰减变成 chunk 内前缀</h3>
+      <p>
+        一个 block 处理一个 <span class="math-inline">(chunk, head)</span>，64 个线程对应 64 个 token。
+        前 32 行用一个 warp 做 inclusive scan，后 32 行加上前一个 warp 的总和，得到 chunk 内前缀 <span class="math-inline">g_t</span>。
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:690–723</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="690">
+          <li>__global__ void chunk_scale_rows(const PreparedT&lt;Packed&gt; *prepared,</li>
+          <li>                                 const float *scalars, float *out, int tokens,</li>
+          <li>                                 int heads) {</li>
+          <li>  const int chunk = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;</li>
+          <li>  const int base = chunk * CFB, count = min(CFB, tokens - base);</li>
+          <li>  const bool live = tid &lt; count;</li>
+          <li>  const int row = (base + tid) * heads + h;</li>
+          <li>  const float log_g = live ? chunk_prepared_log_decay&lt;Packed, D&gt;(</li>
+          <li>                                 prepared, scalars, row)</li>
+          <li>                           : 0.0f;</li>
+          <li>  const float beta =</li>
+          <li>      live ? chunk_prepared_beta&lt;Packed, D&gt;(prepared, scalars, row) : 0.0f;</li>
+          <li>  // A 64-token chunk spans two warps, so the second one carries the first</li>
+          <li>  // one's total instead of scanning across the block.</li>
+          <li>  __shared__ float carry, last_prefix;</li>
+          <li>  float prefix = chunk_log_prefix(log_g, tid % 32);</li>
+          <li>  if (tid == 31)</li>
+          <li>    carry = prefix;</li>
+          <li>  __syncthreads();</li>
+          <li>  if (tid &gt;= 32)</li>
+          <li>    prefix += carry;</li>
+          <li>  if (tid == count - 1)</li>
+          <li>    last_prefix = prefix;</li>
+          <li>  __syncthreads();</li>
+          <li>  const float last = last_prefix;</li>
+          <li>  const float out_scale = expf(prefix);</li>
+          <li>  float *dst = out + ((size_t)(chunk * heads + h) * 6) * CFB;</li>
+          <li>  dst[tid] = prefix;</li>
+          <li>  dst[CFB + tid] = out_scale;</li>
+          <li>  dst[2 * CFB + tid] = expf(-prefix);</li>
+          <li>  dst[3 * CFB + tid] = expf(last - prefix);</li>
+          <li>  dst[4 * CFB + tid] = beta;</li>
+          <li>  dst[5 * CFB + tid] = beta * out_scale;</li>
+          <li>}</li>
+        </ol>
+      </div>
+      <p>六排输出分别对应：</p>
+      <div class="formula">g_t              = Σ_{j≤t} log_decay_j
+out_scale_t      = exp(g_t)
+inv_scale_t      = exp(−g_t)
+end_weights_t    = exp(g_last − g_t)
+beta_t
+lscale_t         = beta_t · exp(g_t)</div>
+      <p>
+        这六排只依赖本 chunk 的输入，不依赖 S0，所以可以按 <span class="math-inline">(chunk, head)</span> 并行算一次；
+        一个 head 的四个 V-slice CTA 直接复用，不再各自重复 exp 和 scan。
+      </p>
+
+      <h3>4.5 垂直网格：先算 A 和 (I+L)⁻¹</h3>
+      <p>
+        <span class="mono">chunk_attn_bf16</span> 和 <span class="mono">chunk_coeff_bf16</span> 的 grid 都是
+        <span class="math-inline">(chunks, heads)</span>：所有 chunk 同时准备，不在串行链上。
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:742–778</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="742">
+          <li>  for (int i = tid * 8; i &lt; CFB * DK; i += 1024) {</li>
+          <li>    const int r = i / DK, d = i % DK, t = base + r;</li>
+          <li>    const bool live = t &lt; tokens;</li>
+          <li>    *reinterpret_cast&lt;uint4 *&gt;(qt + r * KS + d) =</li>
+          <li>        live ? *reinterpret_cast&lt;const uint4 *&gt;(prepared + t * prow + q_off + d)</li>
+          <li>             : make_uint4(0, 0, 0, 0);</li>
+          <li>    *reinterpret_cast&lt;uint4 *&gt;(kt + r * KS + d) =</li>
+          <li>        live ? *reinterpret_cast&lt;const uint4 *&gt;(prepared + t * prow + q_off +</li>
+          <li>                                              DK + d)</li>
+          <li>             : make_uint4(0, 0, 0, 0);</li>
+          <li>  }</li>
+          <li>  if (tid &lt; CFB)</li>
+          <li>    sc[tid] =</li>
+          <li>        chunk_scale[(size_t)(chunk * heads + h) * (6 * CFB) + 2 * CFB + tid];</li>
+          <li>  __syncthreads();</li>
+          <li>  for (int idx = warp; idx &lt; NTR; idx += 4) {</li>
+          <li>    const int2 block = chunk_tril_tile(idx);</li>
+          <li>    const int r0 = block.x * HB, c0 = block.y * HB;</li>
+          <li>    BF16Acc acc;</li>
+          <li>    wmma::fill_fragment(acc, 0.0f);</li>
+          <li>    chunk_bf16_accumulate&lt;DK, KS, KS, false, true&gt;(qt, kt, acc, r0, c0);</li>
+          <li>    float *dst = tile + warp * HB * HB;</li>
+          <li>    wmma::store_matrix_sync(dst, acc, HB, wmma::mem_row_major);</li>
+          <li>    __syncwarp();</li>
+          <li>    // One lane owns eight consecutive columns of one row, so the narrowed tile</li>
+          <li>    // leaves as a single 16-byte store.</li>
+          <li>    const int r = lane / 2, c = (lane % 2) * 8;</li>
+          <li>    const float *src = dst + r * HB + c;</li>
+          <li>    __align__(16) __nv_bfloat16 out[8];</li>
+          <li>#pragma unroll</li>
+          <li>    for (int j = 0; j &lt; 8; ++j)</li>
+          <li>      out[j] = __float2bfloat16_rn(r0 + r &gt;= c0 + c + j</li>
+          <li>                                       ? src[j] * sc[c0 + c + j]</li>
+          <li>                                       : 0.0f);</li>
+          <li>    *reinterpret_cast&lt;uint4 *&gt;(aout + (size_t)(chunk * heads + h) * CFB * CFB +</li>
+          <li>                               (r0 + r) * CFB + c0 + c) =</li>
+          <li>        *reinterpret_cast&lt;const uint4 *&gt;(out);</li>
+          <li>  }</li>
+        </ol>
+      </div>
+      <p>
+        A 的公式是 <span class="math-inline long">A[r,c] = exp(G_r − G_c) · (Q_r · K_c)</span>。
+        代码只保留 <span class="math-inline">r ≥ c</span>，写入时乘列缩放 <span class="math-inline">exp(−G_c)</span>；
+        行方向的 <span class="math-inline">exp(G_r)</span> 留到 fused kernel 输出阶段再乘。上三角显式写 0，因为 fused 会整块 stage 这个 tile。
+      </p>
+
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:837–864</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="837">
+          <li>  // Fold the decay/beta mask and the identity into M = I + L in place.</li>
+          <li>  for (int i = tid * 4; i &lt; CFB * CFB; i += 512) {</li>
+          <li>    const int r = i / CFB, c = i % CFB;</li>
+          <li>    float4 z = *reinterpret_cast&lt;const float4 *&gt;(&amp;lt[r * LS + c]);</li>
+          <li>    const float ls = sc[CFB + r];</li>
+          <li>    z.x = r &gt; c ? ls * sc[c] * z.x : (r == c ? 1.0f : 0.0f);</li>
+          <li>    z.y = r &gt; c + 1 ? ls * sc[c + 1] * z.y : (r == c + 1 ? 1.0f : 0.0f);</li>
+          <li>    z.z = r &gt; c + 2 ? ls * sc[c + 2] * z.z : (r == c + 2 ? 1.0f : 0.0f);</li>
+          <li>    z.w = r &gt; c + 3 ? ls * sc[c + 3] * z.w : (r == c + 3 ? 1.0f : 0.0f);</li>
+          <li>    *reinterpret_cast&lt;float4 *&gt;(&amp;lt[r * LS + c]) = z;</li>
+          <li>  }</li>
+          <li>  __syncthreads();</li>
+          <li>  // One lane owns one column of a diagonal block, and the four blocks are</li>
+          <li>  // independent, so every warp inverts its own at the same time.</li>
+          <li>  if (tid % 32 &lt; HB) {</li>
+          <li>    const int off = warp * HB, c = tid % 32;</li>
+          <li>    float own[HB];</li>
+          <li>#pragma unroll</li>
+          <li>    for (int i = 0; i &lt; HB; ++i) {</li>
+          <li>      float s = i == c ? 1.0f : 0.0f;</li>
+          <li>#pragma unroll</li>
+          <li>      for (int j = 0; j &lt; HB; ++j)</li>
+          <li>        if (j &lt; i) s = __fmaf_rn(-lt[(off + i) * LS + off + j], own[j], s);</li>
+          <li>      own[i] = s;</li>
+          <li>    }</li>
+          <li>#pragma unroll</li>
+          <li>    for (int i = 0; i &lt; HB; ++i) ai[(off + i) * LS + off + c] = own[i];</li>
+          <li>  }</li>
+        </ol>
+      </div>
+      <p>
+        L 是 <span class="math-inline long">beta_r · exp(G_r − G_c) · (K_r · K_c)</span>（仅 <span class="math-inline">r &gt; c</span>）。
+        代码把 mask 和单位阵 I 折成 <span class="math-inline">M = I + L</span>，再按 16×16 对角块做前向代入；
+        非对角块在 868–911 行用 FP32 小矩阵乘补齐。最终输出 BF16 的 <span class="math-inline">(I+L)⁻¹</span>。
+        这一步的价值是：串行 fused loop 里只需要一次 <span class="math-inline">inverse × RHS</span>，而不是每个 chunk 现做三角求解。
+      </p>
+
+      <h3>4.6 fused kernel：资源布局与 warp 分工</h3>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:936–970</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="936">
+          <li>  constexpr int CBV = Fast ? CFB : CB;</li>
+          <li>  constexpr int KS = DK + 8, SS = CV + 8;</li>
+          <li>  constexpr int LS = CBV + 4;</li>
+          <li>  // CT column tiles of 16 cover the V slice; TP tiles cover one whole product.</li>
+          <li>  // The narrowed attention tile is always CBV wide, so it needs its own stride</li>
+          <li>  // once the slice is narrower than a chunk.</li>
+          <li>  constexpr int CT = CV / 16, TP = (CBV / 16) * CT, ATS = CBV + 8;</li>
+          <li>  // Q*S0 and A*delta must land on the same warp. With four tiles or fewer they</li>
+          <li>  // take the upper half of the block and K*S0 takes the lower half; a wider</li>
+          <li>  // slice needs all eight warps for each product in turn.</li>
+          <li>  constexpr int QB = TP &lt;= 4 ? 4 : 0;</li>
+          <li>  static_assert(CV == 16 || CV == 32);</li>
+          <li>  static_assert(Fast || CV == 32, "the precise schedule assumes two V tiles");</li>
+          <li>  static_assert(!Fast || CV == 16, "the 64-token chunk only fits a 16-wide slice");</li>
+          <li>  constexpr int KB = DK % 32 == 0 ? 32 : 16;</li>
+          <li>  constexpr int D = 2 * DK + DV, PS = chunk_prepared_stride&lt;Fast, D&gt;;</li>
+          <li>  const int h = blockIdx.y, vbase = blockIdx.x * CV, tid = threadIdx.x;</li>
+          <li>  int prow = heads * PS, q_off = h * PS, k_off = q_off + DK,</li>
+          <li>      v_off = q_off + 2 * DK;</li>
+          <li>  if constexpr (Fast) {</li>
+          <li>    prow = 2 * key_heads * DK + heads * DV;</li>
+          <li>    q_off = (h / (heads / key_heads)) * 2 * DK;</li>
+          <li>    k_off = q_off + DK;</li>
+          <li>    v_off = 2 * key_heads * DK + h * DV;</li>
+          <li>  }</li>
+          <li>  const int warp = tid / 32, row = (warp / 2) * 16, col = (warp % 2) * 16;</li>
+        </ol>
+      </div>
+      <p>
+        launch 配置是 <span class="math-inline">dim3(DV/16, heads)</span>、256 线程、<span class="math-inline">__maxnreg__(176)</span>。
+        对 128 列 V、16 个 head，就是 <strong>8 × 16 = 128 个 CTA</strong>，正好铺满 128 个 SM；每个 CTA 只负责 16 列 V。
+        176 regs × 256 线程约 45k registers，一个 CTA 放得下（SM 有 64k）；两个 CTA 就超过 64k，所以一个 SM 只驻留一个 CTA。这不是 occupancy 不够，而是串行链 kernel 的正确选择。
+      </p>
+      <p>
+        <span class="math-inline">TP=4、QB=4</span>：warp 0–3 做 K·S0，warp 4–7 做 Q·S0/A·delta；
+        64-token chunk 的 state 乘积刚好是 4 个 16 列 tile，八个 warp 都能参与。
+      </p>
+
+      <h3>4.7 串行 chunk loop：八步</h3>
+      <p>
+        外层 <span class="mono">for (chunk ...)</span> 是唯一串行的部分：<span class="math-inline">S0 → delta → S_end</span>。
+        循环开头用的 K/Q/V/标量/逆矩阵，都是上一轮预取的下一 chunk 数据。
+      </p>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:1217–1263</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="1217">
+          <li>      if (warp &lt; TP) {</li>
+          <li>        for (int start = 0; start &lt; DK; start += KB)</li>
+          <li>          chunk_bf16_accumulate&lt;KB, KS, SS&gt;(ah + start, s0h + start * SS, acc,</li>
+          <li>                                            krow, kcol);</li>
+          <li>        wmma::store_matrix_sync(d_storage + krow * FPST + kcol, acc, FPST,</li>
+          <li>                                wmma::mem_row_major);</li>
+          <li>      }</li>
+          <li>      wmma::fill_fragment(acc, 0.0f);</li>
+          <li>      if (warp &gt;= QB &amp;&amp; warp &lt; QB + TP)</li>
+          <li>        for (int start = 0; start &lt; DK; start += KB)</li>
+          <li>          chunk_bf16_accumulate&lt;KB, KS, SS&gt;(qh + start, s0h + start * SS, acc,</li>
+          <li>                                            orow, ocol);</li>
+          <li>      __syncthreads();</li>
+          <li>      // Q*S0 was the last reader of the staged Q, so the published attention</li>
+          <li>      // tile takes over its storage here, beside the right-hand-side narrow.</li>
+          <li>#pragma unroll</li>
+          <li>      for (int j = 0; j &lt; LP; ++j) {</li>
+          <li>        const int e = tid * 8 + j * 2048;</li>
+          <li>        *reinterpret_cast&lt;uint4 *&gt;(qh + (e / CBV) * ATS + e % CBV) = apre[j];</li>
+          <li>      }</li>
+          <li>      // (I+L)*delta = beta*V - beta*exp(G)*K*S0. Both state products have read</li>
+          <li>      // the S0 mirror, so the right-hand side narrows straight into it: the</li>
+          <li>      // solve is then one Tensor Core product against the published inverse</li>
+          <li>      // instead of a scalar chain on a single warp.</li>
+          <li>      if (tid &lt; VP) {</li>
+          <li>        const int e = tid * 4, t = e / CV, c = e % CV;</li>
+          <li>        const float4 z =</li>
+          <li>            *reinterpret_cast&lt;const float4 *&gt;(&amp;d_storage[t * FPST + c]);</li>
+          <li>        const float bt = betas[t], st = bt * out_scale[t];</li>
+          <li>        chunk_store4(s0h + t * SS + c, bt * vreg.x - st * z.x,</li>
+          <li>                     bt * vreg.y - st * z.y, bt * vreg.z - st * z.z,</li>
+          <li>                     bt * vreg.w - st * z.w);</li>
+          <li>      }</li>
+          <li>      __syncthreads();</li>
+          <li>      if (warp &lt; TP) {</li>
+          <li>        wmma::fill_fragment(acc, 0.0f);</li>
+          <li>        chunk_bf16_accumulate&lt;CBV, AIS, SS&gt;(ai, s0h, acc, krow, kcol);</li>
+          <li>        wmma::store_matrix_sync(d_storage + krow * FPST + kcol, acc, FPST,</li>
+          <li>                                wmma::mem_row_major);</li>
+          <li>      }</li>
+          <li>      __syncthreads();</li>
+        </ol>
+      </div>
+      <p>这一段对应前五步：</p>
+      <div class="formula">1. prefetch      下一 chunk 的 K/Q/V、六个标量、inverse tile
+2. K·S0         warp 0–3，写进 FP32 delta scratch
+3. Q·S0         warp 4–7，累加器留在寄存器
+4. RHS          beta·V − beta·exp(G)·K·S0，窄化进 S0 mirror
+5. delta        (I+L)⁻¹ · RHS，一次 WMMA</div>
+      <p>
+        注意 S0 mirror 在 K·S0 和 Q·S0 都读完之后就被 RHS 覆盖，不多占一块 scratch；
+        Q 的 shared 存储也在 Q·S0 之后立刻被 A tile 覆盖。这些“生命周期复用”是后面 −17.5 µs 那类优化的基础。
+      </p>
+
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:1267–1310</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="1267">
+          <li>      #pragma unroll</li>
+          <li>      for (int v4 = 0; v4 &lt; VPT &amp;&amp; tid * 4 + v4 * 1024 &lt; CBV * CV; ++v4) {</li>
+          <li>        const int e = tid * 4 + v4 * 1024, t = e / CV, c = e % CV;</li>
+          <li>        const float4 z =</li>
+          <li>            *reinterpret_cast&lt;const float4 *&gt;(&amp;d_storage[t * FPST + c]);</li>
+          <li>        local_delta[v4 * 4] = z.x;</li>
+          <li>        local_delta[v4 * 4 + 1] = z.y;</li>
+          <li>        local_delta[v4 * 4 + 2] = z.z;</li>
+          <li>        local_delta[v4 * 4 + 3] = z.w;</li>
+          <li>      }</li>
+          <li>      if constexpr (!Fast)</li>
+          <li>        __syncthreads();</li>
+          <li>      // The delta narrows into the dead coefficient tile; its second plane</li>
+          <li>      // carries the chunk end weight the state update needs.</li>
+          <li>      #pragma unroll</li>
+          <li>      for (int v4 = 0; v4 &lt; VPT &amp;&amp; tid * 4 + v4 * 1024 &lt; CBV * CV; ++v4) {</li>
+          <li>        const int e = tid * 4 + v4 * 1024, t = e / CV, c = e % CV;</li>
+          <li>        chunk_store4(dh + t * SS + c, local_delta[v4 * 4],</li>
+          <li>                     local_delta[v4 * 4 + 1], local_delta[v4 * 4 + 2],</li>
+          <li>                     local_delta[v4 * 4 + 3]);</li>
+          <li>        if (!ckpt) {</li>
+          <li>          const float ws = end_weights[t];</li>
+          <li>          chunk_store4(dl + t * SS + c, local_delta[v4 * 4] * ws,</li>
+          <li>                       local_delta[v4 * 4 + 1] * ws,</li>
+          <li>                       local_delta[v4 * 4 + 2] * ws,</li>
+          <li>                       local_delta[v4 * 4 + 3] * ws);</li>
+          <li>        }</li>
+          <li>      }</li>
+          <li>      __syncthreads();</li>
+          <li>      if (!ckpt) {</li>
+          <li>        // The output half is live in registers on warps 4-7 and the state pass</li>
+          <li>        // only needs K, its own delta plane and the state, so both halves of</li>
+          <li>        // the tail share one barrier. The product lands in the substitution's</li>
+          <li>        // tile, which nothing reads any more, and the state tiles split evenly</li>
+          <li>        // over all eight warps.</li>
+          <li>        if (warp &gt;= QB &amp;&amp; warp &lt; QB + TP) {</li>
+          <li>          chunk_bf16_accumulate&lt;CBV, ATS, SS&gt;(qh, dh, acc, orow, ocol);</li>
+          <li>          wmma::store_matrix_sync(d_storage + orow * FPST + ocol, acc, FPST,</li>
+          <li>                                  wmma::mem_row_major);</li>
+          <li>        }</li>
+          <li>        for (int t2 = warp; t2 &lt; (DK / 16) * CT; t2 += 8)</li>
+          <li>          chunk_bf16_mma&lt;CBV, KS, SS, true&gt;(</li>
+          <li>              ah, dl, state, SK, (t2 / CT) * 16, (t2 % CT) * 16, state, SK,</li>
+          <li>              end_decay, s0h, SS);</li>
+          <li>        __syncthreads();</li>
+        </ol>
+      </div>
+      <p>后半段对应第 6–8 步：</p>
+      <div class="formula">6. delta 收窄   读回寄存器，写进已经死掉的 coefficient tile
+7. output       Q·S0 + A·delta，最后按行乘 exp(G)
+8. state        S_end = exp(G_last)·S0 + Kᵀ·(exp(G_last−G)·delta)</div>
+      <p>
+        <span class="mono">ckpt=false</span> 时，warp 4–7 算输出、八个 warp 同时更新状态，两者只隔一个 barrier；
+        需要 checkpoint 的 chunk 例外，走顺序调度，并用 BF16 high/low 三乘积单独发布 prefix state。
+      </p>
+
+      <h3>4.8 host 侧：顺序、pipeline 与 norm</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">#</th><th>kernel</th><th>输入</th><th>输出</th><th>为什么在这个位置</th></tr></thead>
+          <tbody>
+            <tr><td class="num">1</td><td>prepare_gdn_split</td><td>mixed、conv weight、a/b/dt/alog</td><td>prepared、scalars</td><td>卷积和门控只依赖本 token 窗口</td></tr>
+            <tr><td class="num">2</td><td>chunk_scale_rows</td><td>prepared、scalars</td><td>chunk_scale</td><td>六个标量按 chunk/head 算一次，四个 V-slice 共享</td></tr>
+            <tr><td class="num">3</td><td>chunk_coeff_bf16</td><td>K、chunk_scale</td><td>lower = (I+L)⁻¹</td><td>不依赖 S0，所有 chunk 并行</td></tr>
+            <tr><td class="num">4</td><td>chunk_attn_bf16</td><td>Q、K、chunk_scale</td><td>attention = A</td><td>不依赖 V slice，所有 chunk 并行</td></tr>
+            <tr><td class="num">5</td><td>chunk_fused_bf16</td><td>prepared、初始状态、lower、A</td><td>output、final/checkpoint state</td><td>唯一串行段：S0 → delta → S_end</td></tr>
+            <tr><td class="num">6</td><td>gated_norm_prefill</td><td>output、z、norm weight</td><td>最终 output</td><td>RMSNorm + SiLU gate，逐行独立</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="code-card">
+        <div class="code-head"><span class="path">python/minisgl/kernel/csrc/jit/gdn_chunk.cu:1811–1821</span><button class="copy" type="button">复制</button></div>
+        <ol class="code-lines" start="1811">
+          <li>  if constexpr (Fast &amp;&amp; DK == 128 &amp;&amp; DV == 128 &amp;&amp;</li>
+          <li>                std::is_same_v&lt;T, __nv_bfloat16&gt;) {</li>
+          <li>    // Slicing only pays once the per-slice prologue is amortized: below 3072</li>
+          <li>    // tokens the boundary-state round trips and extra launches cost more than</li>
+          <li>    // the overlap wins (512/1024/2048 tokens measured 20%/11%/4% slower).</li>
+          <li>    if (checkpoint == 0 &amp;&amp; tokens &gt;= 96 * TCB) {</li>
+          <li>      const cudaError_t pipelined = launch_gdn_chunk_pipeline&lt;T, DK, DV, Fast&gt;(</li>
+          <li>          p, tokens, heads, kh, eps, stream);</li>
+          <li>      if (pipelined != cudaErrorNotSupported)</li>
+          <li>        return pipelined;</li>
+          <li>    }</li>
+          <li>  }</li>
+        </ol>
+      </div>
+      <p>
+        pipeline 只在 <span class="math-inline long">checkpoint == 0 && tokens ≥ 96 × TCB</span> 时启用。fast 的 <span class="math-inline">TCB=64</span>，
+        所以门槛是 <strong>6144</strong>；4096 仍然走单次 launch。代码注释里的 3072 是旧的 32-token 配置，已经过期。
+      </p>
+      <p>
+        最后 <span class="mono">gated_norm_prefill</span> 一行一个 warp：
+        <span class="math-inline long">output = RMSNorm(output) · weight · silu(z)</span>。
+        它不参与 GDN 的状态链，但属于算子计时范围，所以 graph 的 167.4 µs 包含它。
+      </p>
+
+      <div class="note">
+        <span class="label">这一节的结论</span>
+        主干可以压缩成一句话：<strong>prepare 把卷积、归一化和门控变成 packed 行；两个垂直 grid 把所有不依赖 S0 的矩阵提前算完；fused kernel 只保留 S0 → delta → S_end 的串行链，并把 K/Q/V、标量、逆矩阵和 A 都提前一个 chunk 取。</strong>
+        后面年表里的每个 µs，基本都能落回这几段代码中的某一处。
+      </div>
+    </section>
+
+    <!-- 05 -->
     <section id="math">
-      <h2><span class="num">04</span>算法：块内依赖怎么变成矩阵乘</h2>
+      <h2><span class="num">05</span>算法：块内依赖怎么变成矩阵乘</h2>
       <p class="sub">这一段和仓库的 chunk 推导一致。看懂五个式子，后面的优化才有落点。</p>
 
       <p>设一个 chunk 有 <span class="math-inline">C = 64</span> 个 token，<span class="math-inline">G_i = Σ_{j≤i} log_decay_j</span>。Q、K、V 按 token 排成行，K 已归一化，Q 已含 <span class="math-inline">1/√Dk</span>。先算两个块内矩阵：</p>
@@ -636,9 +1203,9 @@ S_end = exp(G[-1]) · S0 + Kᵀ · ( exp(G[-1] − G)[:,None] · delta )</div>
       <p class="small muted">卷积状态仍取对应 history 窗口；返回前把 checkpoint/final state 压缩成独立缓冲区，避免视图保留整个 chunk boundary 缓冲区。MTP verify 因为需要逐 token journal，强制走融合递推，接受/拒绝边界语义不变。</p>
     </section>
 
-    <!-- 05 -->
+    <!-- 06 -->
     <section id="timeline">
-      <h2><span class="num">05</span>4090 优化年表：每一次到底改了什么</h2>
+      <h2><span class="num">06</span>4090 优化年表：每一次到底改了什么</h2>
       <p class="sub">
         下面只列 RTX 4090 上的 fast packed 提交。每张卡回答三个问题：<strong>原来的等待在哪里、改了什么、数字变了多少</strong>。
         11-25/26 的“before→after”来自各提交自己的测量轮次；12-03 换了新基线，不能和 11-26 直接相接。
@@ -789,9 +1356,9 @@ S_end = exp(G[-1]) · S0 + Kᵀ · ( exp(G[-1] − G)[:,None] · delta )</div>
       </div>
     </section>
 
-    <!-- 06 -->
+    <!-- 07 -->
     <section id="numbers">
-      <h2><span class="num">06</span>数据：每一轮到底换了多少</h2>
+      <h2><span class="num">07</span>数据：每一轮到底换了多少</h2>
       <p class="sub">先看 2048-token graph 的检查点，再看每个提交自己的 before→after。最后一节拆分 1.41×、1.17×、1.43× 三个分母。</p>
 
       <h3>2048-token graph：检查点轨迹（越低越好）</h3>
@@ -871,9 +1438,9 @@ S_end = exp(G[-1]) · S0 + Kᵀ · ( exp(G[-1] − G)[:,None] · delta )</div>
       <p class="table-note">1.41× 可以由 167.4/118.7 直接复算；1.17× 和 1.43× 是另外两个分母，不能拿 1.41 去解释它们。同样，1.43× 不是“比 1.41× 更慢的同一件事”，而是包含了不同范围的开销。</p>
     </section>
 
-    <!-- 07 -->
+    <!-- 08 -->
     <section id="mechanisms">
-      <h2><span class="num">07</span>五个关键机制：为什么这些 µs 能被拿掉</h2>
+      <h2><span class="num">08</span>五个关键机制：为什么这些 µs 能被拿掉</h2>
       <p class="sub">把时间线里的改动归类，会发现它们反复在做五件事。理解这五件事，比记住每个 commit hash 更有用。</p>
 
       <h3>机制一：把串行段压到最小，而不是把矩阵乘做大</h3>
@@ -973,9 +1540,9 @@ solve → delta → Q·S0 + A·delta
       <p class="small muted">三行 <span class="mono">static_assert</span> 解释了 64-token chunk 的耦合：<span class="mono">CBV=64</span> 时，状态乘积是 4 个 16 列 tile；V slice 必须同时降到 16，否则这个乘积放不下。也就是说，12-03 的收益不是改一个常量，而是同时改 chunk 宽度、slice 宽度、warp 分工和 tile stride。</p>
     </section>
 
-    <!-- 08 -->
+    <!-- 09 -->
     <section id="boundaries">
-      <h2><span class="num">08</span>边界与误区：这些结论不能外推</h2>
+      <h2><span class="num">09</span>边界与误区：这些结论不能外推</h2>
       <p class="sub">本页只覆盖 4090 的 BF16 fast 路径。下面这些边界决定了数字能说明什么，不能说明什么。</p>
 
       <div class="grid-2">
@@ -1022,9 +1589,9 @@ solve → delta → Q·S0 + A·delta
       </div>
     </section>
 
-    <!-- 09 -->
+    <!-- 10 -->
     <section id="repro">
-      <h2><span class="num">09</span>复现与口径：怎么自己验证</h2>
+      <h2><span class="num">10</span>复现与口径：怎么自己验证</h2>
       <p class="sub">下面的命令适用于 Linux + CUDA 的 4090 环境。正确性测试不需要打开 fast 环境变量；算子基准为了复现本页的 fast 路径，需要显式启用。</p>
 
       <h3>正确性测试</h3>
@@ -1084,9 +1651,9 @@ solve → delta → Q·S0 + A·delta
       </div>
     </section>
 
-    <!-- 10 -->
+    <!-- 11 -->
     <section id="exercises">
-      <h2><span class="num">10</span>自测：能不能把这条因果链讲清楚</h2>
+      <h2><span class="num">11</span>自测：能不能把这条因果链讲清楚</h2>
       <p class="sub">答案都藏在正文里。先自己回答，再展开。</p>
 
       <div class="exercise">
